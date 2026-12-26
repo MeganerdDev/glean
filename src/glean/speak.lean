@@ -563,49 +563,381 @@ def St.cAtom (p : Place) (names : Said) (d : String) (scalars : List (String × 
   | _ => ""
 end
 
-/-- emit `O(1)` (constant `K`) or `O(log K)` (symbolic `K`) closed-form `Mat2.powMod` lowering for
-    a kernel-recognized `SL(2, Z)` unimodular shear loop (`glean.sl2_powFast_eq`, `glean.sl2_powMod_eq`). -/
-private def emitSl2LoopC (p : Place) (names : Said) (d : String) (scalars : List (String × Nat))
+/-- emit `O(1)` compile-time or `O(log K)` runtime modular `Aff2` (`SL(2)` / `ASL(2)`) lowering for one 2-channel pair. -/
+private def emitAff2PairC (p : Place) (names : Said) (d : String) (scalars : List (String × Nat))
     (env : AbsEnv) (bfly : List (String × String × String))
-    (a : String) (i : List Ex) (b : String) (j : List Ex) (m : Mat2) (bound : Ex) : String :=
+    (a : String) (i : List Ex) (b : String) (j : List Ex) (aff : Aff2) (bound : Ex) : String :=
   let ra := p.decl.reg a
   let u := if ra.type == "int64_t" || ra.type == "uint64_t" then "uint64_t" else "uint32_t"
   let lit := if u == "uint64_t" then "UINT64_C" else "UINT32_C"
   let aAt := placeAt p names scalars true a i
   let bAt := placeAt p names scalars true b j
+  let hasOff := aff.da != 0 || aff.db != 0
   match bound with
   | .num k =>
       if k ≤ 0 then ""
       else
-        let mk := m.powMod k.toNat ra.ring.m
+        let ak := aff.powMod k.toNat ra.ring.m
+        let daS := if ak.da == 0 then "" else s!" + {lit}({ak.da})"
+        let dbS := if ak.db == 0 then "" else s!" + {lit}({ak.db})"
         s!"{d}\{\n" ++
         s!"{d}    const {u} va_ = ({u}){aAt}, vb_ = ({u}){bAt};\n" ++
-        s!"{d}    {aAt} = ({ra.type})({lit}({mk.a}) * va_ + {lit}({mk.b}) * vb_);\n" ++
-        s!"{d}    {bAt} = ({ra.type})({lit}({mk.c}) * va_ + {lit}({mk.d}) * vb_);\n" ++
+        s!"{d}    {aAt} = ({ra.type})({lit}({ak.m.a}) * va_ + {lit}({ak.m.b}) * vb_{daS});\n" ++
+        s!"{d}    {bAt} = ({ra.type})({lit}({ak.m.c}) * va_ + {lit}({ak.m.d}) * vb_{dbS});\n" ++
         s!"{d}}\n"
   | _ =>
-      let m0 := m.mod ra.ring.m
+      let a0 := aff.mod ra.ring.m
       let bC := bound.cWith p names scalars true env false bfly
+      if !hasOff then
+        s!"{d}\{\n" ++
+        s!"{d}    const int64_t g_k_ = (int64_t)({bC});\n" ++
+        s!"{d}    uint64_t g_n_ = (g_k_ > 0) ? (uint64_t)g_k_ : 0u;\n" ++
+        s!"{d}    {u} r00 = 1u, r01 = 0u, r10 = 0u, r11 = 1u;\n" ++
+        s!"{d}    {u} m00 = {lit}({a0.m.a}), m01 = {lit}({a0.m.b}), m10 = {lit}({a0.m.c}), m11 = {lit}({a0.m.d});\n" ++
+        s!"{d}    while (g_n_ > 0u) \{\n" ++
+        s!"{d}        if (g_n_ & 1u) \{\n" ++
+        s!"{d}            const {u} t00 = ({u})(r00 * m00 + r01 * m10), t01 = ({u})(r00 * m01 + r01 * m11);\n" ++
+        s!"{d}            const {u} t10 = ({u})(r10 * m00 + r11 * m10), t11 = ({u})(r10 * m01 + r11 * m11);\n" ++
+        s!"{d}            r00 = t00; r01 = t01; r10 = t10; r11 = t11;\n" ++
+        s!"{d}        }\n" ++
+        s!"{d}        const {u} n00 = ({u})(m00 * m00 + m01 * m10), n01 = ({u})(m00 * m01 + m01 * m11);\n" ++
+        s!"{d}        const {u} n10 = ({u})(m10 * m00 + m11 * m10), n11 = ({u})(m10 * m01 + m11 * m11);\n" ++
+        s!"{d}        m00 = n00; m01 = n01; m10 = n10; m11 = n11;\n" ++
+        s!"{d}        g_n_ >>= 1;\n" ++
+        s!"{d}    }\n" ++
+        s!"{d}    const {u} va_ = ({u}){aAt}, vb_ = ({u}){bAt};\n" ++
+        s!"{d}    {aAt} = ({ra.type})(r00 * va_ + r01 * vb_);\n" ++
+        s!"{d}    {bAt} = ({ra.type})(r10 * va_ + r11 * vb_);\n" ++
+        s!"{d}}\n"
+      else
+        s!"{d}\{\n" ++
+        s!"{d}    const int64_t g_k_ = (int64_t)({bC});\n" ++
+        s!"{d}    uint64_t g_n_ = (g_k_ > 0) ? (uint64_t)g_k_ : 0u;\n" ++
+        s!"{d}    {u} r00 = 1u, r01 = 0u, r10 = 0u, r11 = 1u, rd0 = 0u, rd1 = 0u;\n" ++
+        s!"{d}    {u} m00 = {lit}({a0.m.a}), m01 = {lit}({a0.m.b}), m10 = {lit}({a0.m.c}), m11 = {lit}({a0.m.d}), md0 = {lit}({a0.da}), md1 = {lit}({a0.db});\n" ++
+        s!"{d}    while (g_n_ > 0u) \{\n" ++
+        s!"{d}        if (g_n_ & 1u) \{\n" ++
+        s!"{d}            const {u} t00 = ({u})(r00 * m00 + r01 * m10), t01 = ({u})(r00 * m01 + r01 * m11);\n" ++
+        s!"{d}            const {u} t10 = ({u})(r10 * m00 + r11 * m10), t11 = ({u})(r10 * m01 + r11 * m11);\n" ++
+        s!"{d}            const {u} td0 = ({u})(r00 * md0 + r01 * md1 + rd0), td1 = ({u})(r10 * md0 + r11 * md1 + rd1);\n" ++
+        s!"{d}            r00 = t00; r01 = t01; r10 = t10; r11 = t11; rd0 = td0; rd1 = td1;\n" ++
+        s!"{d}        }\n" ++
+        s!"{d}        const {u} n00 = ({u})(m00 * m00 + m01 * m10), n01 = ({u})(m00 * m01 + m01 * m11);\n" ++
+        s!"{d}        const {u} n10 = ({u})(m10 * m00 + m11 * m10), n11 = ({u})(m10 * m01 + m11 * m11);\n" ++
+        s!"{d}        const {u} nd0 = ({u})(m00 * md0 + m01 * md1 + md0), nd1 = ({u})(m10 * md0 + m11 * md1 + md1);\n" ++
+        s!"{d}        m00 = n00; m01 = n01; m10 = n10; m11 = n11; md0 = nd0; md1 = nd1;\n" ++
+        s!"{d}        g_n_ >>= 1;\n" ++
+        s!"{d}    }\n" ++
+        s!"{d}    const {u} va_ = ({u}){aAt}, vb_ = ({u}){bAt};\n" ++
+        s!"{d}    {aAt} = ({ra.type})(r00 * va_ + r01 * vb_ + rd0);\n" ++
+        s!"{d}    {bAt} = ({ra.type})(r10 * va_ + r11 * vb_ + rd1);\n" ++
+        s!"{d}}\n"
+
+/-- emit shared-exponent `O(log K)` lowering when both blocks of an `SL(2)×SL(2)` pair have identical `Aff2` & ring. -/
+private def emitAff2PairSameC (p : Place) (names : Said) (d : String) (scalars : List (String × Nat))
+    (env : AbsEnv) (bfly : List (String × String × String))
+    (a1 : String) (i1 : List Ex) (b1 : String) (j1 : List Ex)
+    (a2 : String) (i2 : List Ex) (b2 : String) (j2 : List Ex)
+    (aff : Aff2) (bound : Ex) : String :=
+  let ra := p.decl.reg a1
+  let u := if ra.type == "int64_t" || ra.type == "uint64_t" then "uint64_t" else "uint32_t"
+  let lit := if u == "uint64_t" then "UINT64_C" else "UINT32_C"
+  let a1At := placeAt p names scalars true a1 i1
+  let b1At := placeAt p names scalars true b1 j1
+  let a2At := placeAt p names scalars true a2 i2
+  let b2At := placeAt p names scalars true b2 j2
+  let hasOff := aff.da != 0 || aff.db != 0
+  let a0 := aff.mod ra.ring.m
+  let bC := bound.cWith p names scalars true env false bfly
+  let offDecl := if hasOff then s!", rd0 = 0u, rd1 = 0u" else ""
+  let offInit := if hasOff then s!", md0 = {lit}({a0.da}), md1 = {lit}({a0.db})" else ""
+  let offMulR := if hasOff then s!"{d}            const {u} td0 = ({u})(r00 * md0 + r01 * md1 + rd0), td1 = ({u})(r10 * md0 + r11 * md1 + rd1);\n" else ""
+  let offSetR := if hasOff then " rd0 = td0; rd1 = td1;" else ""
+  let offMulM := if hasOff then s!"{d}        const {u} nd0 = ({u})(m00 * md0 + m01 * md1 + md0), nd1 = ({u})(m10 * md0 + m11 * md1 + md1);\n" else ""
+  let offSetM := if hasOff then " md0 = nd0; md1 = nd1;" else ""
+  let addRd0 := if hasOff then " + rd0" else ""
+  let addRd1 := if hasOff then " + rd1" else ""
+  s!"{d}\{\n" ++
+  s!"{d}    const int64_t g_k_ = (int64_t)({bC});\n" ++
+  s!"{d}    uint64_t g_n_ = (g_k_ > 0) ? (uint64_t)g_k_ : 0u;\n" ++
+  s!"{d}    {u} r00 = 1u, r01 = 0u, r10 = 0u, r11 = 1u{offDecl};\n" ++
+  s!"{d}    {u} m00 = {lit}({a0.m.a}), m01 = {lit}({a0.m.b}), m10 = {lit}({a0.m.c}), m11 = {lit}({a0.m.d}){offInit};\n" ++
+  s!"{d}    while (g_n_ > 0u) \{\n" ++
+  s!"{d}        if (g_n_ & 1u) \{\n" ++
+  s!"{d}            const {u} t00 = ({u})(r00 * m00 + r01 * m10), t01 = ({u})(r00 * m01 + r01 * m11);\n" ++
+  s!"{d}            const {u} t10 = ({u})(r10 * m00 + r11 * m10), t11 = ({u})(r10 * m01 + r11 * m11);\n" ++
+  offMulR ++
+  s!"{d}            r00 = t00; r01 = t01; r10 = t10; r11 = t11;{offSetR}\n" ++
+  s!"{d}        }\n" ++
+  s!"{d}        const {u} n00 = ({u})(m00 * m00 + m01 * m10), n01 = ({u})(m00 * m01 + m01 * m11);\n" ++
+  s!"{d}        const {u} n10 = ({u})(m10 * m00 + m11 * m10), n11 = ({u})(m10 * m01 + m11 * m11);\n" ++
+  offMulM ++
+  s!"{d}        m00 = n00; m01 = n01; m10 = n10; m11 = n11;{offSetM}\n" ++
+  s!"{d}        g_n_ >>= 1;\n" ++
+  s!"{d}    }\n" ++
+  s!"{d}    \{\n" ++
+  s!"{d}        const {u} va_ = ({u}){a1At}, vb_ = ({u}){b1At};\n" ++
+  s!"{d}        {a1At} = ({ra.type})(r00 * va_ + r01 * vb_{addRd0});\n" ++
+  s!"{d}        {b1At} = ({ra.type})(r10 * va_ + r11 * vb_{addRd1});\n" ++
+  s!"{d}    }\n" ++
+  s!"{d}    \{\n" ++
+  s!"{d}        const {u} va_ = ({u}){a2At}, vb_ = ({u}){b2At};\n" ++
+  s!"{d}        {a2At} = ({ra.type})(r00 * va_ + r01 * vb_{addRd0});\n" ++
+  s!"{d}        {b2At} = ({ra.type})(r10 * va_ + r11 * vb_{addRd1});\n" ++
+  s!"{d}    }\n" ++
+  s!"{d}}\n"
+
+private def emitMat4RowTerms (lit : String) (c0 c1 c2 c3 dc : Int) : String :=
+  let ts : List String :=
+    (if c0 == 0 then [] else [s!"{lit}({c0}) * v0_"]) ++
+    (if c1 == 0 then [] else [s!"{lit}({c1}) * v1_"]) ++
+    (if c2 == 0 then [] else [s!"{lit}({c2}) * v2_"]) ++
+    (if c3 == 0 then [] else [s!"{lit}({c3}) * v3_"]) ++
+    (if dc == 0 then [] else [s!"{lit}({dc})"])
+  if ts.isEmpty then "0u" else " + ".intercalate ts
+
+/-- emit `O(1)` compile-time or `O(log K)` runtime coupled `4×4` symplectic Koopman lowering (`glean.mat4_powMod_eq`). -/
+private def emitAff4CoupledC (p : Place) (names : Said) (d : String) (scalars : List (String × Nat))
+    (env : AbsEnv) (bfly : List (String × String × String))
+    (s0 s1 s2 s3 : String × List Ex) (aff : Aff4) (bound : Ex) : String :=
+  let r0 := p.decl.reg s0.1
+  let u := if r0.type == "int64_t" || r0.type == "uint64_t" then "uint64_t" else "uint32_t"
+  let lit := if u == "uint64_t" then "UINT64_C" else "UINT32_C"
+  let p0 := placeAt p names scalars true s0.1 s0.2
+  let p1 := placeAt p names scalars true s1.1 s1.2
+  let p2 := placeAt p names scalars true s2.1 s2.2
+  let p3 := placeAt p names scalars true s3.1 s3.2
+  match bound with
+  | .num k =>
+      if k ≤ 0 then ""
+      else
+        let ak := aff.powMod k.toNat r0.ring.m
+        let e0 := emitMat4RowTerms lit ak.m.tl.a ak.m.tl.b ak.m.tr.a ak.m.tr.b ak.d0
+        let e1 := emitMat4RowTerms lit ak.m.tl.c ak.m.tl.d ak.m.tr.c ak.m.tr.d ak.d1
+        let e2 := emitMat4RowTerms lit ak.m.bl.a ak.m.bl.b ak.m.br.a ak.m.br.b ak.d2
+        let e3 := emitMat4RowTerms lit ak.m.bl.c ak.m.bl.d ak.m.br.c ak.m.br.d ak.d3
+        s!"{d}\{\n" ++
+        s!"{d}    const {u} v0_ = ({u}){p0}, v1_ = ({u}){p1}, v2_ = ({u}){p2}, v3_ = ({u}){p3};\n" ++
+        s!"{d}    {p0} = ({r0.type})({e0});\n" ++
+        s!"{d}    {p1} = ({r0.type})({e1});\n" ++
+        s!"{d}    {p2} = ({r0.type})({e2});\n" ++
+        s!"{d}    {p3} = ({r0.type})({e3});\n" ++
+        s!"{d}}\n"
+  | _ =>
+      let a0 := aff.mod r0.ring.m
+      let bC := bound.cWith p names scalars true env false bfly
+      let hasOff := aff.d0 != 0 || aff.d1 != 0 || aff.d2 != 0 || aff.d3 != 0
+      let mInit :=
+        s!"{lit}({a0.m.tl.a}), {lit}({a0.m.tl.b}), {lit}({a0.m.tr.a}), {lit}({a0.m.tr.b}), " ++
+        s!"{lit}({a0.m.tl.c}), {lit}({a0.m.tl.d}), {lit}({a0.m.tr.c}), {lit}({a0.m.tr.d}), " ++
+        s!"{lit}({a0.m.bl.a}), {lit}({a0.m.bl.b}), {lit}({a0.m.br.a}), {lit}({a0.m.br.b}), " ++
+        s!"{lit}({a0.m.bl.c}), {lit}({a0.m.bl.d}), {lit}({a0.m.br.c}), {lit}({a0.m.br.d})"
+      let dDecl := if hasOff then s!"{d}    {u} rd_[4] = \{ 0u, 0u, 0u, 0u };\n{d}    {u} md_[4] = \{ {lit}({a0.d0}), {lit}({a0.d1}), {lit}({a0.d2}), {lit}({a0.d3}) };\n" else ""
+      let dStepR := if hasOff then
+        s!"{d}            {u} td_[4];\n" ++
+        s!"{d}            for (int r_ = 0; r_ < 4; r_++) td_[r_] = ({u})(rm_[r_*4+0]*md_[0] + rm_[r_*4+1]*md_[1] + rm_[r_*4+2]*md_[2] + rm_[r_*4+3]*md_[3] + rd_[r_]);\n" ++
+        s!"{d}            for (int r_ = 0; r_ < 4; r_++) rd_[r_] = td_[r_];\n"
+        else ""
+      let dStepM := if hasOff then
+        s!"{d}        {u} nd_[4];\n" ++
+        s!"{d}        for (int r_ = 0; r_ < 4; r_++) nd_[r_] = ({u})(bm_[r_*4+0]*md_[0] + bm_[r_*4+1]*md_[1] + bm_[r_*4+2]*md_[2] + bm_[r_*4+3]*md_[3] + md_[r_]);\n" ++
+        s!"{d}        for (int r_ = 0; r_ < 4; r_++) md_[r_] = nd_[r_];\n"
+        else ""
+      let addRd (r : Nat) := if hasOff then s!" + rd_[{r}]" else ""
       s!"{d}\{\n" ++
       s!"{d}    const int64_t g_k_ = (int64_t)({bC});\n" ++
       s!"{d}    uint64_t g_n_ = (g_k_ > 0) ? (uint64_t)g_k_ : 0u;\n" ++
-      s!"{d}    {u} r00 = 1u, r01 = 0u, r10 = 0u, r11 = 1u;\n" ++
-      s!"{d}    {u} m00 = {lit}({m0.a}), m01 = {lit}({m0.b}), m10 = {lit}({m0.c}), m11 = {lit}({m0.d});\n" ++
+      s!"{d}    {u} rm_[16] = \{ 1u,0u,0u,0u, 0u,1u,0u,0u, 0u,0u,1u,0u, 0u,0u,0u,1u };\n" ++
+      s!"{d}    {u} bm_[16] = \{ {mInit} };\n" ++
+      dDecl ++
       s!"{d}    while (g_n_ > 0u) \{\n" ++
       s!"{d}        if (g_n_ & 1u) \{\n" ++
-      s!"{d}            const {u} t00 = ({u})(r00 * m00 + r01 * m10), t01 = ({u})(r00 * m01 + r01 * m11);\n" ++
-      s!"{d}            const {u} t10 = ({u})(r10 * m00 + r11 * m10), t11 = ({u})(r10 * m01 + r11 * m11);\n" ++
-      s!"{d}            r00 = t00; r01 = t01; r10 = t10; r11 = t11;\n" ++
+      dStepR ++
+      s!"{d}            {u} tm_[16];\n" ++
+      s!"{d}            for (int r_ = 0; r_ < 4; r_++) for (int c_ = 0; c_ < 4; c_++)\n" ++
+      s!"{d}                tm_[r_*4+c_] = ({u})(rm_[r_*4+0]*bm_[0+c_] + rm_[r_*4+1]*bm_[4+c_] + rm_[r_*4+2]*bm_[8+c_] + rm_[r_*4+3]*bm_[12+c_]);\n" ++
+      s!"{d}            for (int q_ = 0; q_ < 16; q_++) rm_[q_] = tm_[q_];\n" ++
       s!"{d}        }\n" ++
-      s!"{d}        const {u} n00 = ({u})(m00 * m00 + m01 * m10), n01 = ({u})(m00 * m01 + m01 * m11);\n" ++
-      s!"{d}        const {u} n10 = ({u})(m10 * m00 + m11 * m10), n11 = ({u})(m10 * m01 + m11 * m11);\n" ++
-      s!"{d}        m00 = n00; m01 = n01; m10 = n10; m11 = n11;\n" ++
+      dStepM ++
+      s!"{d}        {u} nm_[16];\n" ++
+      s!"{d}        for (int r_ = 0; r_ < 4; r_++) for (int c_ = 0; c_ < 4; c_++)\n" ++
+      s!"{d}            nm_[r_*4+c_] = ({u})(bm_[r_*4+0]*bm_[0+c_] + bm_[r_*4+1]*bm_[4+c_] + bm_[r_*4+2]*bm_[8+c_] + bm_[r_*4+3]*bm_[12+c_]);\n" ++
+      s!"{d}        for (int q_ = 0; q_ < 16; q_++) bm_[q_] = nm_[q_];\n" ++
       s!"{d}        g_n_ >>= 1;\n" ++
       s!"{d}    }\n" ++
-      s!"{d}    const {u} va_ = ({u}){aAt}, vb_ = ({u}){bAt};\n" ++
-      s!"{d}    {aAt} = ({ra.type})(r00 * va_ + r01 * vb_);\n" ++
-      s!"{d}    {bAt} = ({ra.type})(r10 * va_ + r11 * vb_);\n" ++
+      s!"{d}    const {u} v0_ = ({u}){p0}, v1_ = ({u}){p1}, v2_ = ({u}){p2}, v3_ = ({u}){p3};\n" ++
+      s!"{d}    {p0} = ({r0.type})(rm_[0]*v0_ + rm_[1]*v1_ + rm_[2]*v2_ + rm_[3]*v3_{addRd 0});\n" ++
+      s!"{d}    {p1} = ({r0.type})(rm_[4]*v0_ + rm_[5]*v1_ + rm_[6]*v2_ + rm_[7]*v3_{addRd 1});\n" ++
+      s!"{d}    {p2} = ({r0.type})(rm_[8]*v0_ + rm_[9]*v1_ + rm_[10]*v2_ + rm_[11]*v3_{addRd 2});\n" ++
+      s!"{d}    {p3} = ({r0.type})(rm_[12]*v0_ + rm_[13]*v1_ + rm_[14]*v2_ + rm_[15]*v3_{addRd 3});\n" ++
       s!"{d}}\n"
+
+/-- emit `O(1)` (constant `K`) or `O(log K)` (symbolic `K`) closed-form lowering for single `SL(2)` / `ASL(2)`,
+    paired block-diagonal `SL(2)×SL(2)`, or coupled `4×4` symplectic Koopman loops
+    (backed by `sl2_powMod_eq`, `sl2_pair_powMod_eq`, `aff2_powMod_eq`, `mat4_powMod_eq`). -/
+private def emitSl2BlockLoopC (p : Place) (names : Said) (d : String) (scalars : List (String × Nat))
+    (env : AbsEnv) (bfly : List (String × String × String)) (blk : Sl2Block) (bound : Ex) : String :=
+  match blk with
+  | .single a i b j aff =>
+      emitAff2PairC p names d scalars env bfly a i b j aff bound
+  | .pair a1 i1 b1 j1 aff1 a2 i2 b2 j2 aff2 =>
+      match bound with
+      | .num _ =>
+          emitAff2PairC p names d scalars env bfly a1 i1 b1 j1 aff1 bound ++
+          emitAff2PairC p names d scalars env bfly a2 i2 b2 j2 aff2 bound
+      | _ =>
+          let r1 := p.decl.reg a1; let r2 := p.decl.reg a2
+          if aff1 == aff2 && r1.ring == r2.ring && r1.type == r2.type then
+            emitAff2PairSameC p names d scalars env bfly a1 i1 b1 j1 a2 i2 b2 j2 aff1 bound
+          else
+            emitAff2PairC p names d scalars env bfly a1 i1 b1 j1 aff1 bound ++
+            emitAff2PairC p names d scalars env bfly a2 i2 b2 j2 aff2 bound
+  | .coupled s0 s1 s2 s3 aff =>
+      emitAff4CoupledC p names d scalars env bfly s0 s1 s2 s3 aff bound
+
+/-! ### wave d-a1: `rungs` `O(1)` linear-shift fusion & branch-free `ctz`/`clz` active-bit lowering -/
+
+mutual
+private def substExMap (m : List (String × Ex)) : Ex → Ex
+  | .num k => .num k
+  | .var x => (m.lookup x).getD (.var x)
+  | .at a i => .at a (substExMaps m i)
+  | .seen f i => .seen f (substExMaps m i)
+private def substExMaps (m : List (String × Ex)) : List Ex → List Ex
+  | [] => [] | e :: l => substExMap m e :: substExMaps m l
+end
+
+/-- 1-level pure world `Fn` expansion for `rungs` linear-shift & 32-bit cap recognition (capture-free: `Fn` bodies have no binders). -/
+private def inlineFn1 (fns : List Fn) : Nat → Ex → Ex
+  | 0, e => e
+  | fuel + 1, e =>
+      match e with
+      | .seen f args =>
+          match fns.find? fun fn => fn.name == f && fn.args.length == args.length with
+          | some fn => inlineFn1 fns fuel (substExMap (fn.args.zip args) fn.body)
+          | none => e
+      | _ => e
+
+/-- attempt to rewrite a linear-shift `rungs j of delta { inner }` body into an `O(1)`-per-element
+    branch-free statement (`a[idx] ±= base * delta_masked`, proved exact by `glean.rungs_linear_jump_exact`). -/
+private def emitRungsLinearC (p : Place) (names : Said) (d : String) (k : Nat) (scalars : List (String × Nat))
+    (env : AbsEnv) (bfly : List (String × String × String))
+    (j : String) (delta : Ex) (deltaVar : String) : St → Option String
+  | .skip => some ""
+  | .act o a idx e =>
+      if o != .add && o != .sub then none
+      else
+        let r := p.decl.reg a
+        let wBits : Nat := if r.ring.m == 2 ^ 64 then 64 else if r.ring.m == 2 ^ 32 then 32 else 0
+        if !whole r || wBits == 0 || (namess idx).contains j then none
+        else
+          let eInl := inlineFn1 p.fns 2 e
+          match eInl.rungsShiftBase j wBits with
+          | none => none
+          | some (base, cap) =>
+              if base.reads.contains a then none
+              else
+                let u := if wBits == 64 then "uint64_t" else "uint32_t"
+                let opS := if o == .add then "+" else "-"
+                let at_ := placeAt p names scalars true a idx
+                let baseS := base.cWith p names scalars true env false bfly
+                let dmS :=
+                  if wBits == 32 && cap ≥ 32 then s!"(uint32_t){deltaVar}"
+                  else if cap == 63 then deltaVar
+                  else
+                    let mask : Nat := (2 ^ cap) - 1
+                    s!"(({u})({deltaVar} & UINT64_C({mask})))"
+                some s!"{d}{at_} = ({r.type})(({u}){at_} {opS} ({u})({baseS}) * {dmS});\n"
+  | .each u x bound body =>
+      if x == j || bound.names.contains j then none
+      else
+        let cx := cname x
+        let envLoop := (x, AbsVal.loopIdx (bound.absVal p.decl env)) :: env
+        match emitRungsLinearC p names (d ++ "        ") (k + 1) scalars envLoop bfly j delta deltaVar body with
+        | none => none
+        | some bodyC =>
+            let indep := !p.nested && body.indep p.decl x
+            let bC := bound.cWith p names scalars true env false bfly
+            if indep && !body.hasBranch then
+              some (s!"{d}\{\n{d}    const int32_t end{k} = (int32_t)({bC});\n{d}    #ifdef _OPENMP\n{d}    #ifndef __CUDA_ARCH__\n{d}    #pragma omp simd\n{d}    #endif\n{d}    #endif\n{d}    for (int32_t {cx} = 0; {cx} < end{k}; {cx}++) \{\n{bodyC}{d}    }\n{d}}\n")
+            else if u then
+              some (s!"{d}for (int32_t {cx} = 0, end{k} = (int32_t)({bC}); {cx} < end{k}; {cx}++) \{\n{bodyC}{d}}\n")
+            else
+              some (s!"{d}for (int32_t {cx} = (int32_t)({bC}); {cx}-- > 0;) \{\n{bodyC}{d}}\n")
+  | .seq s t =>
+      if apart s.writes (t.reads p.decl) && apart t.writes (s.reads p.decl) then
+        (emitRungsLinearC p names d k scalars env bfly j delta deltaVar s).bind fun sC =>
+        (emitRungsLinearC p names d (k + 1) scalars env bfly j delta deltaVar t).map fun tC =>
+          sC ++ tC
+      else none
+  | _ => none
+
+/-- whether every use of `j` inside a `rungs` body is statically inactive for `j ≥ 32`
+    (enabling compact 32-bit `uint32_t` mask + `glean_ctz32`/`glean_clz32` under `--opt --cuda-occ`). -/
+private def stRungsCap32 (fns : List Fn) (j : String) : St → Bool
+  | .skip => true
+  | .act _ _ i e => !(namess i).contains j && (inlineFn1 fns 2 e).rungsCap32 j
+  | .seq s t => stRungsCap32 fns j s && stRungsCap32 fns j t
+  | .when (.seen "<" [.var y, .num k]) _ => y == j && 1 ≤ k && k ≤ 32
+  | .when c s => !c.names.contains j && stRungsCap32 fns j s
+  | .each _ x n s => x != j && !n.names.contains j && stRungsCap32 fns j s
+  | _ => false
+
+/-- strip a top-level `when j < 32` guard inside `rungs` once `uint32_t g_rm_` already guarantees `0 ≤ j < 32`. -/
+private def stripCap32Guard (j : String) (s : St) : St :=
+  match s.flat with
+  | [.when (.seen "<" [.var y, .num 32]) inner'] => if y == j then inner' else s
+  | _ => s
+
+/-- active bit positions `< cap` of integer literal `k` in ascending order. -/
+private def constActiveBits (k : Int) (cap : Nat) : List Nat :=
+  let u : Nat := if k ≥ 0 then k.toNat else (k % (2 ^ 64 : Int)).toNat
+  (List.range cap).filter fun b => ((u / (2 ^ b)) % 2) == 1
+
+/-- rewrite a linear-shift `rungs` body into an AST statement for CUDA kernel stage fusion. -/
+private def rungsLinearToSt (p : Place) (j : String) (delta : Ex) : St → Option St
+  | .skip => some .skip
+  | .act o a idx e =>
+      if o != .add && o != .sub then none
+      else
+        let r := p.decl.reg a
+        let wBits : Nat := if r.ring.m == 2 ^ 64 then 64 else if r.ring.m == 2 ^ 32 then 32 else 0
+        if !whole r || wBits == 0 || (namess idx).contains j then none
+        else
+          let eInl := inlineFn1 p.fns 2 e
+          match eInl.rungsShiftBase j wBits with
+          | none => none
+          | some (base, cap) =>
+              if base.reads.contains a then none
+              else
+                let mask : Int := (2 ^ cap : Int) - 1
+                let dm : Ex := if wBits == 32 && cap ≥ 32 then .seen "&" [delta, .num 4294967295]
+                               else .seen "&" [delta, .num mask]
+                let prod : Ex := .seen "mull" [base, dm]
+                some (.act o a idx prod)
+  | .each u x bound body =>
+      if x == j || bound.names.contains j then none
+      else (rungsLinearToSt p j delta body).map fun b' => .each u x bound b'
+  | .seq s t =>
+      if apart s.writes (t.reads p.decl) && apart t.writes (s.reads p.decl) then
+        (rungsLinearToSt p j delta s).bind fun s' =>
+        (rungsLinearToSt p j delta t).map fun t' => .seq s' t'
+      else none
+  | _ => none
+
+/-- flatten linear-shift `rungs` into independent `each` stages for CUDA kernel emission. -/
+private def expandLinearRungsForCuda (p : Place) (s : St) : List St :=
+  let rec go : St → List St
+    | .seq a b => go a ++ go b
+    | .each _ x bound body =>
+        match St.rungsInfo x bound body with
+        | some (delta, inner) =>
+            match rungsLinearToSt p x delta inner with
+            | some rewritten => rewritten.flat
+            | none => [.each true x bound body]
+        | none => [.each true x bound body]
+    | other => [other]
+  go s
 
 partial def St.c (p : Place) (names : Said) (d : String) (k : Nat) (scalars : List (String × Nat) := [])
     (optMode : Bool := false) (env : AbsEnv := []) (cudaOcc : Bool := false)
@@ -661,32 +993,73 @@ partial def St.c (p : Place) (names : Said) (d : String) (k : Nat) (scalars : Li
         else s!"{d}    const __auto_type {cx} = {e.cWith p names scalars optMode env false bfly};\n"
       s!"{d}\{\n{declLine}{s.c p names' (d ++ "    ") (k + 1) scalars optMode env' cudaOcc bfly}{d}}\n"
   | .each u x e s =>
-      let sl2Opt := if optMode && !p.nested then s.sl2LoopInfo p.decl x e else none
+      let sl2Opt := if optMode && !p.nested then s.sl2BlockLoopInfo p.decl x e else none
       match sl2Opt with
-      | some (a, i, b, j, m) =>
-          emitSl2LoopC p names d scalars env bfly a i b j m e
+      | some blk =>
+          emitSl2BlockLoopC p names d scalars env bfly blk e
       | none =>
-        let cx := cname x
-        let envLoop := (x, AbsVal.loopIdx (e.absVal p.decl env)) :: env
-        let emitLoop : String :=
-          let indep := !p.nested && s.indep p.decl x
-          let simdOk := indep && !s.hasBranch
-          if simdOk then
-            -- By `glean.rounds_rev_eq_fwd`, cross-iteration independent loops commute identically in forward order,
-            -- unlocking canonical `#pragma omp simd` and forward hardware prefetching on both `fwd` and `back`.
-            s!"{d}\{\n{d}    const int32_t end{k} = (int32_t)({e.cWith p names scalars optMode env false bfly});\n{d}    #ifdef _OPENMP\n{d}    #ifndef __CUDA_ARCH__\n{d}    #pragma omp simd\n{d}    #endif\n{d}    #endif\n{d}    for (int32_t {cx} = 0; {cx} < end{k}; {cx}++) \{\n{s.c p names (d ++ "        ") (k + 1) scalars optMode envLoop cudaOcc bfly}{d}    }\n{d}}\n"
-          else if u then
-            s!"{d}for (int32_t {cx} = 0, end{k} = (int32_t)({e.cWith p names scalars optMode env false bfly}); {cx} < end{k}; {cx}++) \{\n{s.c p names (d ++ "    ") (k + 1) scalars optMode envLoop cudaOcc bfly}{d}}\n"
-          else
-            s!"{d}for (int32_t {cx} = (int32_t)({e.cWith p names scalars optMode env false bfly}); {cx}-- > 0;) \{\n{s.c p names (d ++ "    ") (k + 1) scalars optMode envLoop cudaOcc bfly}{d}}\n"
-        -- Unroll small constant inner leaf loops (`1 <= n <= 8`, proved exact by `rounds_unroll_*`).
-        match e with
-        | .num n =>
-            if n ≥ 1 && n ≤ 8 && !s.hasEach then
-              let idxs := if u then List.range n.toNat else (List.range n.toNat).reverse
-              String.join (idxs.map fun j => s.c p ((x, toString j) :: names) d (k + 1) scalars optMode ((x, AbsVal.const (Int.ofNat j)) :: env) cudaOcc bfly)
-            else emitLoop
-        | _ => emitLoop
+        let rungsOpt := if optMode && !p.nested then St.rungsInfo x e s else none
+        match rungsOpt with
+        | some (delta, inner) =>
+            let deltaC := delta.cWith p names scalars true env false bfly
+            let dvar := s!"g_dm_{k}"
+            match emitRungsLinearC p names (d ++ "    ") (k + 1) scalars env bfly x delta dvar inner with
+            | some linC =>
+                s!"{d}\{\n{d}    const uint64_t {dvar} = (uint64_t)({deltaC}) & UINT64_C(0x7fffffffffffffff);\n{linC}{d}}\n"
+            | none =>
+                let cap32 := stRungsCap32 p.fns x inner
+                let capN := if cap32 then 32 else 63
+                let innerEff := if cap32 then stripCap32Guard x inner else inner
+                let unrollConst : Option String :=
+                  match delta with
+                  | .num kv =>
+                      let bs := constActiveBits kv capN
+                      if bs.isEmpty then some ""
+                      else if bs.length ≤ 8 && !innerEff.hasEach then
+                        let ord := if u then bs else bs.reverse
+                        some (String.join (ord.map fun b =>
+                          innerEff.c p ((x, toString b) :: names) d (k + 1) scalars true ((x, AbsVal.const (Int.ofNat b)) :: env) cudaOcc bfly))
+                      else none
+                  | _ => none
+                match unrollConst with
+                | some code => code
+                | none =>
+                    let cx := cname x
+                    let rvar := s!"g_rm_{k}"
+                    let envRung := (x, AbsVal.loopIdx (AbsVal.const (Int.ofNat capN))) :: env
+                    let bodyC := innerEff.c p names (d ++ "        ") (k + 1) scalars true envRung cudaOcc bfly
+                    if cap32 then
+                      if u then
+                        s!"{d}\{\n{d}    uint32_t {rvar} = (uint32_t)(uint64_t)({deltaC});\n{d}    while ({rvar} != 0u) \{\n{d}        const int32_t {cx} = (int32_t)glean_ctz32((int64_t)(uint64_t){rvar});\n{d}        {rvar} &= {rvar} - 1u;\n{bodyC}{d}    }\n{d}}\n"
+                      else
+                        s!"{d}\{\n{d}    uint32_t {rvar} = (uint32_t)(uint64_t)({deltaC});\n{d}    while ({rvar} != 0u) \{\n{d}        const int32_t {cx} = (int32_t)(31 - glean_clz32((int64_t)(uint64_t){rvar}));\n{d}        {rvar} ^= UINT32_C(1) << (uint32_t){cx};\n{bodyC}{d}    }\n{d}}\n"
+                    else
+                      if u then
+                        s!"{d}\{\n{d}    uint64_t {rvar} = (uint64_t)({deltaC}) & UINT64_C(0x7fffffffffffffff);\n{d}    while ({rvar} != 0u) \{\n{d}        const int32_t {cx} = (int32_t)glean_ctz64((int64_t){rvar});\n{d}        {rvar} &= {rvar} - 1u;\n{bodyC}{d}    }\n{d}}\n"
+                      else
+                        s!"{d}\{\n{d}    uint64_t {rvar} = (uint64_t)({deltaC}) & UINT64_C(0x7fffffffffffffff);\n{d}    while ({rvar} != 0u) \{\n{d}        const int32_t {cx} = (int32_t)(63 - glean_clz64((int64_t){rvar}));\n{d}        {rvar} ^= UINT64_C(1) << (uint32_t){cx};\n{bodyC}{d}    }\n{d}}\n"
+        | none =>
+          let cx := cname x
+          let envLoop := (x, AbsVal.loopIdx (e.absVal p.decl env)) :: env
+          let emitLoop : String :=
+            let indep := !p.nested && s.indep p.decl x
+            let simdOk := indep && !s.hasBranch
+            if simdOk then
+              -- By `glean.rounds_rev_eq_fwd`, cross-iteration independent loops commute identically in forward order,
+              -- unlocking canonical `#pragma omp simd` and forward hardware prefetching on both `fwd` and `back`.
+              s!"{d}\{\n{d}    const int32_t end{k} = (int32_t)({e.cWith p names scalars optMode env false bfly});\n{d}    #ifdef _OPENMP\n{d}    #ifndef __CUDA_ARCH__\n{d}    #pragma omp simd\n{d}    #endif\n{d}    #endif\n{d}    for (int32_t {cx} = 0; {cx} < end{k}; {cx}++) \{\n{s.c p names (d ++ "        ") (k + 1) scalars optMode envLoop cudaOcc bfly}{d}    }\n{d}}\n"
+            else if u then
+              s!"{d}for (int32_t {cx} = 0, end{k} = (int32_t)({e.cWith p names scalars optMode env false bfly}); {cx} < end{k}; {cx}++) \{\n{s.c p names (d ++ "    ") (k + 1) scalars optMode envLoop cudaOcc bfly}{d}}\n"
+            else
+              s!"{d}for (int32_t {cx} = (int32_t)({e.cWith p names scalars optMode env false bfly}); {cx}-- > 0;) \{\n{s.c p names (d ++ "    ") (k + 1) scalars optMode envLoop cudaOcc bfly}{d}}\n"
+          -- Unroll small constant inner leaf loops (`1 <= n <= 8`, proved exact by `rounds_unroll_*`).
+          match e with
+          | .num n =>
+              if n ≥ 1 && n ≤ 8 && !s.hasEach then
+                let idxs := if u then List.range n.toNat else (List.range n.toNat).reverse
+                String.join (idxs.map fun j => s.c p ((x, toString j) :: names) d (k + 1) scalars optMode ((x, AbsVal.const (Int.ofNat j)) :: env) cudaOcc bfly)
+              else emitLoop
+          | _ => emitLoop
   | .once out a i c s =>
       let r := p.decl.reg a; let at_ := placeAt p names scalars optMode a i; let z := p.decl.before a
       let now := match r.clock with | some (_, e) => e.c p (r.index.zip (cs p names scalars optMode i) ++ names) scalars optMode | none => "0"
@@ -789,7 +1162,7 @@ private def emitCudaStageBody (p : Place) (bs : List (String × Ex)) (x : String
 def St.cudaKernels (p : Place) (name args : String) (s : St) (back : Bool) (optMode : Bool := false) (cudaOcc : Bool := false) : Option String :=
   if p.nested then none else
   let (outerLets, core) := unwrapCudaLets s
-  let flat := core.flat
+  let flat := if optMode then expandLinearRungsForCuda p core else core.flat
   let stagesOpt := flat.map (cudaStageOf p)
   if flat.isEmpty || stagesOpt.any Option.isNone then none
   else
@@ -854,65 +1227,100 @@ def St.rotorJumpC (p : Place) (stepsVar : String) (optMode : Bool := false) : St
       | _, _ => none
   | _ => none
 
-/-- emit O(log T) `SL(2, Z)` `Mat2.pow` jump body for coupled 2-register unimodular linear recurrences
-    (backed by `sl2_det_mul`, `sl2_inv_left`, `sl2_pow_det`, `sl2_apply_pow`). -/
+private def emitAff2PowCalcC (d u lit : String) (aff : Aff2) (ringM : Int) (stepsVar : String) : String :=
+  let a0 := aff.mod ringM
+  let hasOff := aff.da != 0 || aff.db != 0
+  let offDecl := if hasOff then ", rd0 = 0u, rd1 = 0u" else ""
+  let offInit := if hasOff then s!", md0 = {lit}({a0.da}), md1 = {lit}({a0.db})" else ""
+  let offMulR := if hasOff then s!"{d}        const {u} td0 = ({u})(r00 * md0 + r01 * md1 + rd0), td1 = ({u})(r10 * md0 + r11 * md1 + rd1);\n" else ""
+  let offSetR := if hasOff then " rd0 = td0; rd1 = td1;" else ""
+  let offMulM := if hasOff then s!"{d}    const {u} nd0 = ({u})(m00 * md0 + m01 * md1 + md0), nd1 = ({u})(m10 * md0 + m11 * md1 + md1);\n" else ""
+  let offSetM := if hasOff then " md0 = nd0; md1 = nd1;" else ""
+  s!"{d}uint64_t g_n_ = ({stepsVar} > 0) ? (uint64_t){stepsVar} : 0u;\n" ++
+  s!"{d}{u} r00 = 1u, r01 = 0u, r10 = 0u, r11 = 1u{offDecl};\n" ++
+  s!"{d}{u} m00 = {lit}({a0.m.a}), m01 = {lit}({a0.m.b}), m10 = {lit}({a0.m.c}), m11 = {lit}({a0.m.d}){offInit};\n" ++
+  s!"{d}while (g_n_ > 0u) \{\n" ++
+  s!"{d}    if (g_n_ & 1u) \{\n" ++
+  s!"{d}        const {u} t00 = ({u})(r00 * m00 + r01 * m10), t01 = ({u})(r00 * m01 + r01 * m11);\n" ++
+  s!"{d}        const {u} t10 = ({u})(r10 * m00 + r11 * m10), t11 = ({u})(r10 * m01 + r11 * m11);\n" ++
+  offMulR ++
+  s!"{d}        r00 = t00; r01 = t01; r10 = t10; r11 = t11;{offSetR}\n" ++
+  s!"{d}    }\n" ++
+  s!"{d}    const {u} n00 = ({u})(m00 * m00 + m01 * m10), n01 = ({u})(m00 * m01 + m01 * m11);\n" ++
+  s!"{d}    const {u} n10 = ({u})(m10 * m00 + m11 * m10), n11 = ({u})(m10 * m01 + m11 * m11);\n" ++
+  offMulM ++
+  s!"{d}    m00 = n00; m01 = n01; m10 = n10; m11 = n11;{offSetM}\n" ++
+  s!"{d}    g_n_ >>= 1;\n" ++
+  s!"{d}}\n"
+
+/-- emit O(log T + N) hoisted `SL(2, Z)` / `ASL(2)` / paired `SL(2)×SL(2)` / coupled `4×4` jump body
+    (backed by `sl2_powMod_eq`, `sl2_pair_powMod_eq`, `aff2_powMod_eq`, `mat4_powMod_eq`). -/
 def St.sl2JumpC (p : Place) (stepsVar : String) (optMode : Bool := false) (s : St) : Option String :=
+  let stepsEx : Ex := .var stepsVar
   match s.flat with
   | [.each _ x bound body] =>
-      match body.sl2Step p.decl with
-      | some (a, i, b, j, m) =>
+      match body.sl2BlockStep p.decl with
+      | some (.single a i b j aff) =>
           let ra := p.decl.reg a
           let u := if ra.type == "int64_t" || ra.type == "uint64_t" then "uint64_t" else "uint32_t"
+          let lit := if u == "uint64_t" then "UINT64_C" else "UINT32_C"
           let cx := cname x
           let aAt := placeAt p [] [] optMode a i
           let bAt := placeAt p [] [] optMode b j
           let bC := bound.c p [] [] optMode
+          let hasOff := aff.da != 0 || aff.db != 0
+          let add0 := if hasOff then " + rd0" else ""
+          let add1 := if hasOff then " + rd1" else ""
           some (
-            s!"    uint64_t g_n_ = ({stepsVar} > 0) ? (uint64_t){stepsVar} : 0u;\n" ++
-            s!"    {u} r00 = 1u, r01 = 0u, r10 = 0u, r11 = 1u;\n" ++
-            s!"    {u} m00 = ({u})(int64_t)({m.a}), m01 = ({u})(int64_t)({m.b}), m10 = ({u})(int64_t)({m.c}), m11 = ({u})(int64_t)({m.d});\n" ++
-            s!"    while (g_n_ > 0u) \{\n" ++
-            s!"        if (g_n_ & 1u) \{\n" ++
-            s!"            const {u} t00 = ({u})(r00 * m00 + r01 * m10), t01 = ({u})(r00 * m01 + r01 * m11);\n" ++
-            s!"            const {u} t10 = ({u})(r10 * m00 + r11 * m10), t11 = ({u})(r10 * m01 + r11 * m11);\n" ++
-            s!"            r00 = t00; r01 = t01; r10 = t10; r11 = t11;\n" ++
-            s!"        }\n" ++
-            s!"        const {u} n00 = ({u})(m00 * m00 + m01 * m10), n01 = ({u})(m00 * m01 + m01 * m11);\n" ++
-            s!"        const {u} n10 = ({u})(m10 * m00 + m11 * m10), n11 = ({u})(m10 * m01 + m11 * m11);\n" ++
-            s!"        m00 = n00; m01 = n01; m10 = n10; m11 = n11;\n" ++
-            s!"        g_n_ >>= 1;\n" ++
-            s!"    }\n" ++
+            emitAff2PowCalcC "    " u lit aff ra.ring.m stepsVar ++
             s!"    for (int32_t {cx} = 0, end0 = (int32_t)({bC}); {cx} < end0; {cx}++) \{\n" ++
             s!"        const {u} va_ = ({u}){aAt}, vb_ = ({u}){bAt};\n" ++
-            s!"        {aAt} = ({ra.type})(r00 * va_ + r01 * vb_);\n" ++
-            s!"        {bAt} = ({ra.type})(r10 * va_ + r11 * vb_);\n" ++
+            s!"        {aAt} = ({ra.type})(r00 * va_ + r01 * vb_{add0});\n" ++
+            s!"        {bAt} = ({ra.type})(r10 * va_ + r11 * vb_{add1});\n" ++
+            s!"    }\n")
+      | some (.pair a1 i1 b1 j1 aff1 a2 i2 b2 j2 aff2) =>
+          let r1 := p.decl.reg a1; let r2 := p.decl.reg a2
+          let u1 := if r1.type == "int64_t" || r1.type == "uint64_t" then "uint64_t" else "uint32_t"
+          let u2 := if r2.type == "int64_t" || r2.type == "uint64_t" then "uint64_t" else "uint32_t"
+          let lit1 := if u1 == "uint64_t" then "UINT64_C" else "UINT32_C"
+          let lit2 := if u2 == "uint64_t" then "UINT64_C" else "UINT32_C"
+          let cx := cname x
+          let a1At := placeAt p [] [] optMode a1 i1; let b1At := placeAt p [] [] optMode b1 j1
+          let a2At := placeAt p [] [] optMode a2 i2; let b2At := placeAt p [] [] optMode b2 j2
+          let bC := bound.c p [] [] optMode
+          let add10 := if aff1.da != 0 || aff1.db != 0 then " + rd0" else ""
+          let add11 := if aff1.da != 0 || aff1.db != 0 then " + rd1" else ""
+          let add20 := if aff2.da != 0 || aff2.db != 0 then " + rd0" else ""
+          let add21 := if aff2.da != 0 || aff2.db != 0 then " + rd1" else ""
+          some (
+            s!"    \{\n" ++
+            emitAff2PowCalcC "        " u1 lit1 aff1 r1.ring.m stepsVar ++
+            s!"        for (int32_t {cx} = 0, end0 = (int32_t)({bC}); {cx} < end0; {cx}++) \{\n" ++
+            s!"            const {u1} va_ = ({u1}){a1At}, vb_ = ({u1}){b1At};\n" ++
+            s!"            {a1At} = ({r1.type})(r00 * va_ + r01 * vb_{add10});\n" ++
+            s!"            {b1At} = ({r1.type})(r10 * va_ + r11 * vb_{add11});\n" ++
+            s!"        }\n" ++
+            s!"    }\n" ++
+            s!"    \{\n" ++
+            emitAff2PowCalcC "        " u2 lit2 aff2 r2.ring.m stepsVar ++
+            s!"        for (int32_t {cx} = 0, end0 = (int32_t)({bC}); {cx} < end0; {cx}++) \{\n" ++
+            s!"            const {u2} va_ = ({u2}){a2At}, vb_ = ({u2}){b2At};\n" ++
+            s!"            {a2At} = ({r2.type})(r00 * va_ + r01 * vb_{add20});\n" ++
+            s!"            {b2At} = ({r2.type})(r10 * va_ + r11 * vb_{add21});\n" ++
+            s!"        }\n" ++
+            s!"    }\n")
+      | some blk =>
+          let cx := cname x
+          let bC := bound.c p [] [] optMode
+          let inner := emitSl2BlockLoopC p [] "        " [] [] [] blk stepsEx
+          some (
+            s!"    for (int32_t {cx} = 0, end0 = (int32_t)({bC}); {cx} < end0; {cx}++) \{\n" ++
+            inner ++
             s!"    }\n")
       | none => none
   | _ =>
-      match s.sl2Step p.decl with
-      | some (a, i, b, j, m) =>
-          let ra := p.decl.reg a
-          let u := if ra.type == "int64_t" || ra.type == "uint64_t" then "uint64_t" else "uint32_t"
-          let aAt := placeAt p [] [] optMode a i
-          let bAt := placeAt p [] [] optMode b j
-          some (
-            s!"    uint64_t g_n_ = ({stepsVar} > 0) ? (uint64_t){stepsVar} : 0u;\n" ++
-            s!"    {u} r00 = 1u, r01 = 0u, r10 = 0u, r11 = 1u;\n" ++
-            s!"    {u} m00 = ({u})(int64_t)({m.a}), m01 = ({u})(int64_t)({m.b}), m10 = ({u})(int64_t)({m.c}), m11 = ({u})(int64_t)({m.d});\n" ++
-            s!"    while (g_n_ > 0u) \{\n" ++
-            s!"        if (g_n_ & 1u) \{\n" ++
-            s!"            const {u} t00 = ({u})(r00 * m00 + r01 * m10), t01 = ({u})(r00 * m01 + r01 * m11);\n" ++
-            s!"            const {u} t10 = ({u})(r10 * m00 + r11 * m10), t11 = ({u})(r10 * m01 + r11 * m11);\n" ++
-            s!"            r00 = t00; r01 = t01; r10 = t10; r11 = t11;\n" ++
-            s!"        }\n" ++
-            s!"        const {u} n00 = ({u})(m00 * m00 + m01 * m10), n01 = ({u})(m00 * m01 + m01 * m11);\n" ++
-            s!"        const {u} n10 = ({u})(m10 * m00 + m11 * m10), n11 = ({u})(m10 * m01 + m11 * m11);\n" ++
-            s!"        m00 = n00; m01 = n01; m10 = n10; m11 = n11;\n" ++
-            s!"        g_n_ >>= 1;\n" ++
-            s!"    }\n" ++
-            s!"    const {u} va_ = ({u}){aAt}, vb_ = ({u}){bAt};\n" ++
-            s!"    {aAt} = ({ra.type})(r00 * va_ + r01 * vb_);\n" ++
-            s!"    {bAt} = ({ra.type})(r10 * va_ + r11 * vb_);\n")
+      match s.sl2BlockStep p.decl with
+      | some blk => some (emitSl2BlockLoopC p [] "    " [] [] [] blk stepsEx)
       | none => none
 
 /-- a step, out and back (plus optional portable CUDA & auto-rotor / O(log T) SL(2,Z) jump helpers) -/
@@ -1993,6 +2401,12 @@ def St.hasCudaBfly (D : Decl) : St → Bool
   | .when _ s | .let _ _ s | .once _ _ _ _ s | .given _ _ _ _ s | .lend _ _ s => s.hasCudaBfly D
   | _ => false
 
+def St.hasRungs : St → Bool
+  | .each _ x bound body => (St.rungsInfo x bound body).isSome || body.hasRungs
+  | .seq s t => s.hasRungs || t.hasRungs
+  | .when _ s | .let _ _ s | .once _ _ _ _ s | .given _ _ _ _ s | .lend _ _ s => s.hasRungs
+  | _ => false
+
 /-- demand-driven minimal runtime header: emits only helper slices actually referenced by the world and its laws,
     guaranteeing 0-libm, 0-FMA, and 0-import wasm32 cleanliness for all integer and fixed-point worlds. -/
 def headFor (p : Place) (laws : List Law) (optMode : Bool := false) (emitCuda : Bool := false) (cudaOcc : Bool := false) : String :=
@@ -2006,8 +2420,8 @@ def headFor (p : Place) (laws : List Law) (optMode : Bool := false) (emitCuda : 
   let allCalls := callss allExs
   let needFixed := allCalls.any fixedQNames.contains
   let needIeee := allCalls.any ieeeNames.contains
-  let needWhole64 := allCalls.any whole64Names.contains
-  let needBitOps := allCalls.any bitOpNames.contains
+  let needWhole64 := allCalls.any whole64Names.contains || (optMode && emitCuda && optSteps.any St.hasRungs)
+  let needBitOps := allCalls.any bitOpNames.contains || (optMode && optSteps.any St.hasRungs)
   let needTrade := optSteps.any St.hasTrade
   let needRingBarrett := p.regs.any fun (r, _) => !whole r && !(bits r && r.ring.lo == 0) && (barrettMu r.ring.m).isSome
   let needBarrett := optMode && (hasBarrettMods allExs || needRingBarrett)

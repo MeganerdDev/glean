@@ -3883,6 +3883,895 @@ def St.bflyRegs (D : Decl) (x : String) (s : St) : List String :=
     let r := D.reg a
     !writes.contains a && (r.type == "int32_t" || r.type == "uint32_t") && r.index.length == 1
 
+/-! ### wave d-a1: paired `4×4` symplectic / block-diagonal `SL(2)×SL(2)` Koopman lifting, modular affine `ASL(2)` & `rungs` fusion -/
+
+def Mat2.zero : Mat2 := ⟨0, 0, 0, 0⟩
+def Mat2.add (x y : Mat2) : Mat2 := ⟨x.a + y.a, x.b + y.b, x.c + y.c, x.d + y.d⟩
+def Mat2.neg (x : Mat2) : Mat2 := ⟨-x.a, -x.b, -x.c, -x.d⟩
+
+private theorem sl2_add_assoc (x y z : Mat2) : (x.add y).add z = x.add (y.add z) := by
+  cases x; cases y; cases z; simp [Mat2.add, Int.add_assoc]
+
+private theorem sl2_add_zero_left (x : Mat2) : Mat2.zero.add x = x := by
+  cases x; simp [Mat2.zero, Mat2.add]
+
+private theorem sl2_add_zero_right (x : Mat2) : x.add Mat2.zero = x := by
+  cases x; simp [Mat2.zero, Mat2.add]
+
+private theorem sl2_mul_zero_left (x : Mat2) : Mat2.zero.mul x = Mat2.zero := by
+  cases x; simp [Mat2.zero, Mat2.mul]
+
+private theorem sl2_mul_zero_right (x : Mat2) : x.mul Mat2.zero = Mat2.zero := by
+  cases x; simp [Mat2.zero, Mat2.mul]
+
+private theorem sl2_mul_add_left (x y z : Mat2) : x.mul (y.add z) = (x.mul y).add (x.mul z) := by
+  cases x; cases y; cases z
+  simp only [Mat2.mul, Mat2.add]
+  congr 1 <;> simp only [Int.mul_add] <;> omega
+
+private theorem sl2_add_mul_right (x y z : Mat2) : (x.add y).mul z = (x.mul z).add (y.mul z) := by
+  cases x; cases y; cases z
+  simp only [Mat2.mul, Mat2.add]
+  congr 1 <;> simp only [Int.add_mul] <;> omega
+
+private theorem sl2_add_mod (x y : Mat2) (M : Int) :
+    ((x.mod M).add (y.mod M)).mod M = (x.add y).mod M := by
+  cases x; cases y
+  simp only [Mat2.mod, Mat2.add]
+  congr 1 <;> rw [Int.add_emod, Int.emod_emod, Int.emod_emod, ← Int.add_emod]
+
+private theorem sl2_apply_add (m : Mat2) (u v : Int × Int) :
+    m.apply (u.1 + v.1, u.2 + v.2) = ((m.apply u).1 + (m.apply v).1, (m.apply u).2 + (m.apply v).2) := by
+  cases m; cases u; cases v
+  simp only [Mat2.apply]
+  ext <;> simp only [Int.mul_add] <;> omega
+
+/-- paired block-diagonal `SL(2, Z) × SL(2, Z)` matrix for independent 2-channel symplectic / Givens / Koopman pairs. -/
+structure Mat2Pair where
+  m1 : Mat2
+  m2 : Mat2
+deriving DecidableEq, Repr, Inhabited
+
+def Mat2Pair.id : Mat2Pair := ⟨Mat2.id, Mat2.id⟩
+def Mat2Pair.det (p : Mat2Pair) : Int := p.m1.det * p.m2.det
+def Mat2Pair.mul (x y : Mat2Pair) : Mat2Pair := ⟨x.m1.mul y.m1, x.m2.mul y.m2⟩
+def Mat2Pair.inv (p : Mat2Pair) : Mat2Pair := ⟨p.m1.inv, p.m2.inv⟩
+def Mat2Pair.apply (p : Mat2Pair) (v : (Int × Int) × (Int × Int)) : (Int × Int) × (Int × Int) :=
+  (p.m1.apply v.1, p.m2.apply v.2)
+
+def Mat2Pair.pow (p : Mat2Pair) : Nat → Mat2Pair
+  | 0 => Mat2Pair.id
+  | n + 1 => p.mul (p.pow n)
+
+def Mat2Pair.mod (p : Mat2Pair) (M : Int) : Mat2Pair := ⟨p.m1.mod M, p.m2.mod M⟩
+def Mat2Pair.mulMod (x y : Mat2Pair) (M : Int) : Mat2Pair := ⟨x.m1.mulMod y.m1 M, x.m2.mulMod y.m2 M⟩
+def Mat2Pair.powMod (p : Mat2Pair) (n : Nat) (M : Int) : Mat2Pair := ⟨p.m1.powMod n M, p.m2.powMod n M⟩
+
+theorem sl2_pair_pow_eq (p : Mat2Pair) : ∀ n : Nat, p.pow n = ⟨p.m1.pow n, p.m2.pow n⟩
+  | 0 => rfl
+  | n + 1 => by simp [Mat2Pair.pow, Mat2Pair.mul, Mat2.pow, sl2_pair_pow_eq p n]
+
+/-- modular `O(log K)` paired `SL(2)×SL(2)` exponentiation matches `(p.pow n).mod M` bit-for-bit. -/
+theorem sl2_pair_powMod_eq (p : Mat2Pair) (n : Nat) (M : Int) :
+    p.powMod n M = (p.pow n).mod M := by
+  rw [sl2_pair_pow_eq]
+  unfold Mat2Pair.powMod Mat2Pair.mod
+  rw [sl2_powMod_eq, sl2_powMod_eq]
+
+/-- unimodular paired `SL(2)×SL(2)` power cancellation: `(P^{-1})^n * P^n = I` for every `n : Nat`. -/
+theorem sl2_pair_pow_inv_cancel (p : Mat2Pair) (h1 : p.m1.det = 1) (h2 : p.m2.det = 1) (n : Nat) :
+    (p.inv.pow n).mul (p.pow n) = Mat2Pair.id := by
+  rw [sl2_pair_pow_eq, sl2_pair_pow_eq]
+  unfold Mat2Pair.inv Mat2Pair.mul Mat2Pair.id
+  dsimp only
+  rw [sl2_pow_inv_cancel p.m1 h1 n, sl2_pow_inv_cancel p.m2 h2 n]
+
+/-- `O(log T)` paired block-diagonal matrix power matches `n`-fold recurrence iteration exactly over `Z^2 × Z^2`. -/
+theorem sl2_pair_apply_pow (p : Mat2Pair) : ∀ (n : Nat) (v : (Int × Int) × (Int × Int)),
+    (p.pow n).apply v = Nat.repeat p.apply n v
+  | 0, v => by simp [Mat2Pair.pow, Mat2Pair.id, Mat2Pair.apply, Mat2.id, Mat2.apply, Nat.repeat]
+  | n + 1, v => by
+      simp only [Mat2Pair.pow, Mat2Pair.apply, Mat2Pair.mul, Nat.repeat]
+      rw [sl2_apply_mul, sl2_apply_mul]
+      have ih := sl2_pair_apply_pow p n v
+      simp only [Mat2Pair.apply] at ih
+      have h1 := congrArg Prod.fst ih
+      have h2 := congrArg Prod.snd ih
+      dsimp only at h1 h2
+      rw [h1, h2]
+
+/-- unimodular 2-channel modular affine step `v ↦ m · v + (da, db)` (`SL(2, Z) ⋉ Z^2`). -/
+structure Aff2 where
+  m : Mat2
+  da : Int := 0
+  db : Int := 0
+deriving DecidableEq, Repr, Inhabited
+
+def Aff2.id : Aff2 := ⟨Mat2.id, 0, 0⟩
+
+def Aff2.comp (x y : Aff2) : Aff2 :=
+  let t := x.m.apply (y.da, y.db)
+  ⟨x.m.mul y.m, t.1 + x.da, t.2 + x.db⟩
+
+def Aff2.inv (x : Aff2) : Aff2 :=
+  let mi := x.m.inv
+  let t := mi.apply (x.da, x.db)
+  ⟨mi, -t.1, -t.2⟩
+
+def Aff2.apply (x : Aff2) (v : Int × Int) : Int × Int :=
+  let r := x.m.apply v
+  (r.1 + x.da, r.2 + x.db)
+
+def Aff2.pow (x : Aff2) : Nat → Aff2
+  | 0 => Aff2.id
+  | n + 1 => x.comp (x.pow n)
+
+def Aff2.mod (x : Aff2) (M : Int) : Aff2 :=
+  ⟨x.m.mod M, x.da % M, x.db % M⟩
+
+def Aff2.compMod (x y : Aff2) (M : Int) : Aff2 :=
+  (x.comp y).mod M
+
+def Aff2.powModGo (acc base : Aff2) (M : Int) : Nat → Aff2
+  | 0 => acc.mod M
+  | n + 1 =>
+      let k := n + 1
+      let acc' := if k % 2 == 1 then acc.compMod base M else acc
+      Aff2.powModGo acc' (base.compMod base M) M (k / 2)
+termination_by n => n
+
+def Aff2.powMod (x : Aff2) (n : Nat) (M : Int) : Aff2 :=
+  Aff2.powModGo Aff2.id (x.mod M) M n
+
+private theorem aff2_mod_mod (x : Aff2) (M : Int) : (x.mod M).mod M = x.mod M := by
+  cases x; simp [Aff2.mod, sl2_mod_mod]
+
+private theorem aff2_comp_id_left (x : Aff2) : Aff2.id.comp x = x := by
+  cases x; simp only [Aff2.id, Aff2.comp, sl2_mul_id_left]; simp [Mat2.id, Mat2.apply]
+
+private theorem aff2_comp_id_right (x : Aff2) : x.comp Aff2.id = x := by
+  cases x; simp [Aff2.id, Aff2.comp, Mat2.apply, sl2_mul_id_right]
+
+theorem aff2_comp_assoc (x y z : Aff2) : (x.comp y).comp z = x.comp (y.comp z) := by
+  unfold Aff2.comp
+  dsimp only
+  have ha := sl2_apply_add x.m (y.m.apply (z.da, z.db)) (y.da, y.db)
+  have hm := sl2_apply_mul x.m y.m (z.da, z.db)
+  rw [hm, ha]
+  congr 1
+  · exact sl2_mul_assoc x.m y.m z.m
+  · dsimp only; omega
+  · dsimp only; omega
+
+theorem aff2_inv_left (x : Aff2) (hdet : x.m.det = 1) : x.inv.comp x = Aff2.id := by
+  unfold Aff2.inv Aff2.comp Aff2.id
+  dsimp only
+  congr 1
+  · exact sl2_inv_left x.m hdet
+  · omega
+  · omega
+
+private theorem aff2_pow_add (x : Aff2) : ∀ a b : Nat, x.pow (a + b) = (x.pow a).comp (x.pow b)
+  | 0, b => by simp [Aff2.pow, aff2_comp_id_left]
+  | a + 1, b => by
+      have h : a + 1 + b = (a + b) + 1 := by omega
+      rw [h, Aff2.pow, Aff2.pow, aff2_pow_add x a b, aff2_comp_assoc]
+
+private theorem aff2_pow_sq (x : Aff2) : ∀ k : Nat, (x.comp x).pow k = x.pow (2 * k)
+  | 0 => rfl
+  | k + 1 => by
+      have h : 2 * (k + 1) = 2 * k + 1 + 1 := by omega
+      rw [Aff2.pow, aff2_pow_sq x k, h, Aff2.pow, Aff2.pow, aff2_comp_assoc]
+
+private theorem emod_lin2_add (a x b y c M : Int) :
+    ((a % M) * (x % M) + (b % M) * (y % M) + c % M) % M = (a * x + b * y + c) % M := by
+  rw [Int.add_emod _ (c % M), Int.emod_emod, emod_lin2, ← Int.add_emod]
+
+private theorem aff2_comp_mod (x y : Aff2) (M : Int) :
+    ((x.mod M).comp (y.mod M)).mod M = (x.comp y).mod M := by
+  cases x with | mk xm xda xdb =>
+  cases y with | mk ym yda ydb =>
+  simp only [Aff2.mod, Aff2.comp]
+  congr 1
+  · exact sl2_mul_mod xm ym M
+  · cases xm; simp only [Mat2.mod, Mat2.apply]; exact emod_lin2_add _ _ _ _ _ M
+  · cases xm; simp only [Mat2.mod, Mat2.apply]; exact emod_lin2_add _ _ _ _ _ M
+
+private theorem aff2_compMod_eq (x y : Aff2) (M : Int) :
+    (x.mod M).compMod (y.mod M) M = (x.comp y).mod M :=
+  aff2_comp_mod x y M
+
+private theorem aff2_powModGo_eq (M : Int) : ∀ (n : Nat) (acc base : Aff2),
+    Aff2.powModGo (acc.mod M) (base.mod M) M n = (acc.comp (base.pow n)).mod M := by
+  intro n
+  induction n using Nat.strongRecOn with
+  | ind n ih =>
+    intro acc base
+    cases n with
+    | zero => simp [Aff2.powModGo, Aff2.pow, aff2_comp_id_right, aff2_mod_mod]
+    | succ m =>
+      unfold Aff2.powModGo
+      dsimp only
+      have hlt : (m + 1) / 2 < m + 1 := Nat.div_lt_self (Nat.succ_pos m) (by decide)
+      rw [aff2_compMod_eq base base M]
+      by_cases hodd : (m + 1) % 2 = 1
+      · have hb : ((m + 1) % 2 == 1) = true := by simp [hodd]
+        have hpow : base.pow (m + 1) = base.comp (base.pow (2 * ((m + 1) / 2))) := by
+          have hq : base.pow (m + 1) = base.pow ((2 * ((m + 1) / 2)) + 1) := congrArg base.pow (by omega)
+          rw [hq, Aff2.pow]
+        simp only [hb, ite_true]
+        rw [aff2_compMod_eq acc base M, ih ((m + 1) / 2) hlt (acc.comp base) (base.comp base),
+            aff2_pow_sq, aff2_comp_assoc, ← hpow]
+      · have hb : ((m + 1) % 2 == 1) = false := by simp [hodd]
+        have hpow : base.pow (m + 1) = base.pow (2 * ((m + 1) / 2)) := by
+          congr 1; omega
+        simp only [hb, Bool.false_eq_true, ite_false]
+        rw [ih ((m + 1) / 2) hlt acc (base.comp base), aff2_pow_sq, ← hpow]
+
+/-- modular `O(log K)` `Aff2.powMod` matches `(x.pow n).mod M` bit-for-bit for all `n : Nat` and modulus `M`. -/
+theorem aff2_powMod_eq (x : Aff2) (n : Nat) (M : Int) :
+    x.powMod n M = (x.pow n).mod M := by
+  unfold Aff2.powMod
+  have h := aff2_powModGo_eq M n Aff2.id x
+  rw [aff2_comp_id_left] at h
+  cases n with
+  | zero => simp only [Aff2.powModGo, Aff2.pow]
+  | succ k =>
+      have hrest : ∀ (j : Nat) (b : Aff2),
+          Aff2.powModGo Aff2.id (b.mod M) M j = Aff2.powModGo (Aff2.id.mod M) (b.mod M) M j := by
+        intro j
+        induction j using Nat.strongRecOn with
+        | ind j ihj =>
+          intro b
+          cases j with
+          | zero => simp [Aff2.powModGo, aff2_mod_mod]
+          | succ r =>
+            unfold Aff2.powModGo
+            dsimp only
+            have hlt' : (r + 1) / 2 < r + 1 := Nat.div_lt_self (Nat.succ_pos r) (by decide)
+            rw [aff2_compMod_eq b b M]
+            by_cases ho : (r + 1) % 2 = 1
+            · have hbo : ((r + 1) % 2 == 1) = true := by simp [ho]
+              simp only [hbo, ite_true]
+              have h1 : Aff2.id.compMod (b.mod M) M = (Aff2.id.mod M).compMod (b.mod M) M := by
+                unfold Aff2.compMod
+                rw [aff2_comp_id_left, aff2_mod_mod, aff2_comp_mod, aff2_comp_id_left]
+              rw [h1]
+            · have hbo : ((r + 1) % 2 == 1) = false := by simp [ho]
+              simp only [hbo, Bool.false_eq_true, ite_false]
+              exact ihj ((r + 1) / 2) hlt' (b.comp b)
+      rw [hrest (k + 1) x, h]
+
+/-- unimodular affine power cancellation: `(A^{-1})^n ∘ A^n = id` for every `n : Nat`. -/
+theorem aff2_pow_inv_cancel (x : Aff2) (hdet : x.m.det = 1) : ∀ n : Nat,
+    (x.inv.pow n).comp (x.pow n) = Aff2.id
+  | 0 => by simp [Aff2.pow, aff2_comp_id_left]
+  | n + 1 => by
+      have hcomm : x.inv.pow (n + 1) = (x.inv.pow n).comp x.inv := by
+        rw [aff2_pow_add x.inv n 1]
+        simp [Aff2.pow, aff2_comp_id_right]
+      rw [hcomm, Aff2.pow, aff2_comp_assoc, ← aff2_comp_assoc x.inv x, aff2_inv_left x hdet,
+          aff2_comp_id_left, aff2_pow_inv_cancel x hdet n]
+
+/-- 4x4 integer matrix in 2x2 block form `[[tl, tr], [bl, br]]` for coupled symplectic / Koopman lifting. -/
+structure Mat4 where
+  tl : Mat2
+  tr : Mat2
+  bl : Mat2
+  br : Mat2
+deriving DecidableEq, Repr, Inhabited
+
+def Mat4.id : Mat4 := ⟨Mat2.id, Mat2.zero, Mat2.zero, Mat2.id⟩
+def Mat4.blockDiag (p : Mat2Pair) : Mat4 := ⟨p.m1, Mat2.zero, Mat2.zero, p.m2⟩
+def Mat4.isBlockDiag (m : Mat4) : Bool := m.tr == Mat2.zero && m.bl == Mat2.zero
+
+def Mat4.mul (x y : Mat4) : Mat4 :=
+  ⟨(x.tl.mul y.tl).add (x.tr.mul y.bl), (x.tl.mul y.tr).add (x.tr.mul y.br),
+   (x.bl.mul y.tl).add (x.br.mul y.bl), (x.bl.mul y.tr).add (x.br.mul y.br)⟩
+
+def Mat4.apply (m : Mat4) (v : (Int × Int) × (Int × Int)) : (Int × Int) × (Int × Int) :=
+  let a1 := m.tl.apply v.1; let a2 := m.tr.apply v.2
+  let b1 := m.bl.apply v.1; let b2 := m.br.apply v.2
+  ((a1.1 + a2.1, a1.2 + a2.2), (b1.1 + b2.1, b1.2 + b2.2))
+
+def Mat4.mod (m : Mat4) (M : Int) : Mat4 :=
+  ⟨m.tl.mod M, m.tr.mod M, m.bl.mod M, m.br.mod M⟩
+
+def Mat4.mulMod (x y : Mat4) (M : Int) : Mat4 :=
+  (x.mul y).mod M
+
+def Mat4.pow (m : Mat4) : Nat → Mat4
+  | 0 => Mat4.id
+  | n + 1 => m.mul (m.pow n)
+
+def Mat4.powModGo (acc base : Mat4) (M : Int) : Nat → Mat4
+  | 0 => acc.mod M
+  | n + 1 =>
+      let k := n + 1
+      let acc' := if k % 2 == 1 then acc.mulMod base M else acc
+      Mat4.powModGo acc' (base.mulMod base M) M (k / 2)
+termination_by n => n
+
+def Mat4.powMod (m : Mat4) (n : Nat) (M : Int) : Mat4 :=
+  Mat4.powModGo Mat4.id (m.mod M) M n
+
+private theorem sl2_add_comm (x y : Mat2) : x.add y = y.add x := by
+  cases x; cases y; simp [Mat2.add, Int.add_comm]
+
+theorem mat4_mul_assoc (x y z : Mat4) : (x.mul y).mul z = x.mul (y.mul z) := by
+  unfold Mat4.mul
+  dsimp only
+  congr 1 <;>
+    simp only [sl2_add_mul_right, sl2_mul_add_left, sl2_mul_assoc]
+  · rw [sl2_add_assoc, sl2_add_assoc]; congr 1
+    rw [← sl2_add_assoc, sl2_add_comm (x.tr.mul (y.bl.mul z.tl)), sl2_add_assoc]
+  · rw [sl2_add_assoc, sl2_add_assoc]; congr 1
+    rw [← sl2_add_assoc, sl2_add_comm (x.tr.mul (y.bl.mul z.tr)), sl2_add_assoc]
+  · rw [sl2_add_assoc, sl2_add_assoc]; congr 1
+    rw [← sl2_add_assoc, sl2_add_comm (x.br.mul (y.bl.mul z.tl)), sl2_add_assoc]
+  · rw [sl2_add_assoc, sl2_add_assoc]; congr 1
+    rw [← sl2_add_assoc, sl2_add_comm (x.br.mul (y.bl.mul z.tr)), sl2_add_assoc]
+
+private theorem mat4_mul_id_left (x : Mat4) : Mat4.id.mul x = x := by
+  cases x
+  simp [Mat4.id, Mat4.mul, sl2_mul_id_left, sl2_mul_zero_left, sl2_add_zero_left, sl2_add_zero_right]
+
+private theorem mat4_mul_id_right (x : Mat4) : x.mul Mat4.id = x := by
+  cases x
+  simp [Mat4.id, Mat4.mul, sl2_mul_id_right, sl2_mul_zero_right, sl2_add_zero_left, sl2_add_zero_right]
+
+private theorem mat4_mod_mod (m : Mat4) (M : Int) : (m.mod M).mod M = m.mod M := by
+  cases m; simp [Mat4.mod, sl2_mod_mod]
+
+private theorem mat4_pow_add (m : Mat4) : ∀ a b : Nat, m.pow (a + b) = (m.pow a).mul (m.pow b)
+  | 0, b => by simp [Mat4.pow, mat4_mul_id_left]
+  | a + 1, b => by
+      have h : a + 1 + b = (a + b) + 1 := by omega
+      rw [h, Mat4.pow, Mat4.pow, mat4_pow_add m a b, mat4_mul_assoc]
+
+private theorem mat4_pow_sq (m : Mat4) : ∀ k : Nat, (m.mul m).pow k = m.pow (2 * k)
+  | 0 => rfl
+  | k + 1 => by
+      have h : 2 * (k + 1) = 2 * k + 1 + 1 := by omega
+      rw [Mat4.pow, mat4_pow_sq m k, h, Mat4.pow, Mat4.pow, mat4_mul_assoc]
+
+private theorem sl2_add_mul_mod (a b c d : Mat2) (M : Int) :
+    (((a.mod M).mul (b.mod M)).add ((c.mod M).mul (d.mod M))).mod M = ((a.mul b).add (c.mul d)).mod M := by
+  rw [← sl2_add_mod, sl2_mul_mod, sl2_mul_mod, sl2_add_mod]
+
+private theorem mat4_mul_mod (x y : Mat4) (M : Int) :
+    ((x.mod M).mul (y.mod M)).mod M = (x.mul y).mod M := by
+  cases x; cases y
+  simp only [Mat4.mod, Mat4.mul]
+  congr 1 <;> exact sl2_add_mul_mod _ _ _ _ M
+
+private theorem mat4_mulMod_eq (x y : Mat4) (M : Int) :
+    (x.mod M).mulMod (y.mod M) M = (x.mul y).mod M :=
+  mat4_mul_mod x y M
+
+private theorem mat4_powModGo_eq (M : Int) : ∀ (n : Nat) (acc base : Mat4),
+    Mat4.powModGo (acc.mod M) (base.mod M) M n = (acc.mul (base.pow n)).mod M := by
+  intro n
+  induction n using Nat.strongRecOn with
+  | ind n ih =>
+    intro acc base
+    cases n with
+    | zero => simp [Mat4.powModGo, Mat4.pow, mat4_mul_id_right, mat4_mod_mod]
+    | succ m =>
+      unfold Mat4.powModGo
+      dsimp only
+      have hlt : (m + 1) / 2 < m + 1 := Nat.div_lt_self (Nat.succ_pos m) (by decide)
+      rw [mat4_mulMod_eq base base M]
+      by_cases hodd : (m + 1) % 2 = 1
+      · have hb : ((m + 1) % 2 == 1) = true := by simp [hodd]
+        have hpow : base.pow (m + 1) = base.mul (base.pow (2 * ((m + 1) / 2))) := by
+          have hq : base.pow (m + 1) = base.pow ((2 * ((m + 1) / 2)) + 1) := congrArg base.pow (by omega)
+          rw [hq, Mat4.pow]
+        simp only [hb, ite_true]
+        rw [mat4_mulMod_eq acc base M, ih ((m + 1) / 2) hlt (acc.mul base) (base.mul base),
+            mat4_pow_sq, mat4_mul_assoc, ← hpow]
+      · have hb : ((m + 1) % 2 == 1) = false := by simp [hodd]
+        have hpow : base.pow (m + 1) = base.pow (2 * ((m + 1) / 2)) := by
+          congr 1; omega
+        simp only [hb, Bool.false_eq_true, ite_false]
+        rw [ih ((m + 1) / 2) hlt acc (base.mul base), mat4_pow_sq, ← hpow]
+
+/-- modular `O(log K)` `Mat4.powMod` matches `(m.pow n).mod M` bit-for-bit for every `n : Nat` and modulus `M`. -/
+theorem mat4_powMod_eq (m : Mat4) (n : Nat) (M : Int) :
+    m.powMod n M = (m.pow n).mod M := by
+  unfold Mat4.powMod
+  have h := mat4_powModGo_eq M n Mat4.id m
+  rw [mat4_mul_id_left] at h
+  cases n with
+  | zero => simp only [Mat4.powModGo, Mat4.pow]
+  | succ k =>
+      have hrest : ∀ (j : Nat) (b : Mat4),
+          Mat4.powModGo Mat4.id (b.mod M) M j = Mat4.powModGo (Mat4.id.mod M) (b.mod M) M j := by
+        intro j
+        induction j using Nat.strongRecOn with
+        | ind j ihj =>
+          intro b
+          cases j with
+          | zero => simp [Mat4.powModGo, mat4_mod_mod]
+          | succ r =>
+            unfold Mat4.powModGo
+            dsimp only
+            have hlt' : (r + 1) / 2 < r + 1 := Nat.div_lt_self (Nat.succ_pos r) (by decide)
+            rw [mat4_mulMod_eq b b M]
+            by_cases ho : (r + 1) % 2 = 1
+            · have hbo : ((r + 1) % 2 == 1) = true := by simp [ho]
+              simp only [hbo, ite_true]
+              have h1 : Mat4.id.mulMod (b.mod M) M = (Mat4.id.mod M).mulMod (b.mod M) M := by
+                unfold Mat4.mulMod
+                rw [mat4_mul_id_left, mat4_mod_mod, mat4_mul_mod, mat4_mul_id_left]
+              rw [h1]
+            · have hbo : ((r + 1) % 2 == 1) = false := by simp [ho]
+              simp only [hbo, Bool.false_eq_true, ite_false]
+              exact ihj ((r + 1) / 2) hlt' (b.mul b)
+      rw [hrest (k + 1) m, h]
+
+/-- general 4x4 unimodular/symplectic power cancellation: `(inv^n) * (m^n) = I` whenever `inv * m = I`. -/
+theorem mat4_pow_inv_cancel (m inv : Mat4) (hinv : inv.mul m = Mat4.id) : ∀ n : Nat,
+    (inv.pow n).mul (m.pow n) = Mat4.id
+  | 0 => by simp [Mat4.pow, mat4_mul_id_left]
+  | n + 1 => by
+      have hcomm : inv.pow (n + 1) = (inv.pow n).mul inv := by
+        rw [mat4_pow_add inv n 1]
+        simp [Mat4.pow, mat4_mul_id_right]
+      rw [hcomm, Mat4.pow, mat4_mul_assoc, ← mat4_mul_assoc inv m, hinv,
+          mat4_mul_id_left, mat4_pow_inv_cancel m inv hinv n]
+
+/-- 4-channel modular affine step `v ↦ m · v + (d0, d1, d2, d3)` over `Z^4`. -/
+structure Aff4 where
+  m : Mat4
+  d0 : Int := 0
+  d1 : Int := 0
+  d2 : Int := 0
+  d3 : Int := 0
+deriving DecidableEq, Repr, Inhabited
+
+def Aff4.id : Aff4 := ⟨Mat4.id, 0, 0, 0, 0⟩
+
+def Aff4.comp (x y : Aff4) : Aff4 :=
+  let ((t0, t1), (t2, t3)) := x.m.apply ((y.d0, y.d1), (y.d2, y.d3))
+  ⟨x.m.mul y.m, t0 + x.d0, t1 + x.d1, t2 + x.d2, t3 + x.d3⟩
+
+def Aff4.mod (x : Aff4) (M : Int) : Aff4 :=
+  ⟨x.m.mod M, x.d0 % M, x.d1 % M, x.d2 % M, x.d3 % M⟩
+
+def Aff4.compMod (x y : Aff4) (M : Int) : Aff4 :=
+  (x.comp y).mod M
+
+def Aff4.powModGo (acc base : Aff4) (M : Int) : Nat → Aff4
+  | 0 => acc.mod M
+  | n + 1 =>
+      let k := n + 1
+      let acc' := if k % 2 == 1 then acc.compMod base M else acc
+      Aff4.powModGo acc' (base.compMod base M) M (k / 2)
+termination_by n => n
+
+def Aff4.powMod (x : Aff4) (n : Nat) (M : Int) : Aff4 :=
+  Aff4.powModGo Aff4.id (x.mod M) M n
+
+/-- recognized unimodular `SL(2)` / affine `ASL(2)` / paired `SL(2)×SL(2)` / coupled `4×4` symplectic Koopman block. -/
+inductive Sl2Block where
+  | single  (a : String) (i : List Ex) (b : String) (j : List Ex) (aff : Aff2)
+  | pair    (a1 : String) (i1 : List Ex) (b1 : String) (j1 : List Ex) (aff1 : Aff2)
+            (a2 : String) (i2 : List Ex) (b2 : String) (j2 : List Ex) (aff2 : Aff2)
+  | coupled (s0 s1 s2 s3 : String × List Ex) (aff : Aff4)
+deriving Repr
+
+private def isWholeSl2Reg (r : Reg) : Bool :=
+  (r.type == "int32_t" || r.type == "uint32_t" || r.type == "int64_t" || r.type == "uint64_t") &&
+  (r.ring.m == 2 ^ 32 || r.ring.m == 2 ^ 64)
+
+private def slotEq (s1 s2 : String × List Ex) : Bool :=
+  s1.1 == s2.1 && exListEqSyn s1.2 s2.2
+
+private def slotDisjoint (s1 s2 : String × List Ex) : Bool :=
+  s1.1 != s2.1 || differ s1.2 s2.2
+
+/-- parse a pure modular affine linear combination `sum_p c_p * slots[p] + kconst` (excluding `dst`),
+    supporting `+`, `-`, `*`, `mull`, `addl`, `subl`, unsigned `<<`, and `shll`, while strictly refusing
+    nonlinear ops (`>>`, `shrl`, register*register, bitwise, etc.). -/
+private def parseAffEx (slots : List (String × List Ex)) (dst : Nat) (allowShift is64 : Bool) :
+    Ex → Option (List Int × Int)
+  | .num k => some (List.replicate slots.length 0, k)
+  | .at b j =>
+      let rec findIdx (idx : Nat) : List (String × List Ex) → Option Nat
+        | [] => none
+        | s :: rest => if b == s.1 && exListEqSyn j s.2 then some idx else findIdx (idx + 1) rest
+      match findIdx 0 slots with
+      | some p =>
+          if p == dst then none
+          else some ((List.range slots.length).map (fun q => if q == p then (1 : Int) else 0), 0)
+      | none => none
+  | .seen "-" [x] =>
+      (parseAffEx slots dst allowShift is64 x).map fun (cs, k) => (cs.map (-·), -k)
+  | .seen "+" [x, y] =>
+      (parseAffEx slots dst allowShift is64 x).bind fun (cs1, k1) =>
+      (parseAffEx slots dst allowShift is64 y).map fun (cs2, k2) =>
+        ((cs1.zip cs2).map (fun (u, v) => u + v), k1 + k2)
+  | .seen "addl" [x, y] =>
+      if !is64 then none
+      else
+        (parseAffEx slots dst allowShift is64 x).bind fun (cs1, k1) =>
+        (parseAffEx slots dst allowShift is64 y).map fun (cs2, k2) =>
+          ((cs1.zip cs2).map (fun (u, v) => u + v), k1 + k2)
+  | .seen "-" [x, y] =>
+      (parseAffEx slots dst allowShift is64 x).bind fun (cs1, k1) =>
+      (parseAffEx slots dst allowShift is64 y).map fun (cs2, k2) =>
+        ((cs1.zip cs2).map (fun (u, v) => u - v), k1 - k2)
+  | .seen "subl" [x, y] =>
+      if !is64 then none
+      else
+        (parseAffEx slots dst allowShift is64 x).bind fun (cs1, k1) =>
+        (parseAffEx slots dst allowShift is64 y).map fun (cs2, k2) =>
+          ((cs1.zip cs2).map (fun (u, v) => u - v), k1 - k2)
+  | .seen "*" [.num c, x] | .seen "*" [x, .num c] =>
+      (parseAffEx slots dst allowShift is64 x).map fun (cs, k) => (cs.map (· * c), k * c)
+  | .seen "mull" [.num c, x] | .seen "mull" [x, .num c] =>
+      if !is64 then none
+      else (parseAffEx slots dst allowShift is64 x).map fun (cs, k) => (cs.map (· * c), k * c)
+  | .seen "<<" [x, .num s] =>
+      let maxS : Int := if is64 then 62 else 30
+      if allowShift && 0 ≤ s && s ≤ maxS then
+        let factor : Int := (2 ^ s.toNat : Int)
+        (parseAffEx slots dst allowShift is64 x).map fun (cs, k) => (cs.map (· * factor), k * factor)
+      else none
+  | .seen "shll" [x, .num s] =>
+      if is64 && 0 ≤ s && s ≤ 62 then
+        let factor : Int := (2 ^ s.toNat : Int)
+        (parseAffEx slots dst allowShift is64 x).map fun (cs, k) => (cs.map (· * factor), k * factor)
+      else none
+  | _ => none
+
+/-- fold a list of `.act .add/.sub` statements on two slots `(s0, s1)` into a certified unimodular `Aff2`. -/
+private def foldAff2 (D : Decl) (s0 s1 : String × List Ex) (sts : List St) : Option Aff2 :=
+  let r0 := D.reg s0.1; let r1 := D.reg s1.1
+  if !(r0.ring == r1.ring && r0.type == r1.type && isWholeSl2Reg r0) then none
+  else
+    let allowShift := r0.ring.lo == 0
+    let is64 := r0.ring.m == 2 ^ 64
+    let res := sts.foldl (fun acc st =>
+      acc.bind fun cur =>
+        match st with
+        | .act o reg idx e =>
+            if o != .add && o != .sub then none
+            else
+              let sgn : Int := if o == .add then 1 else -1
+              if slotEq (reg, idx) s0 then
+                (parseAffEx [s0, s1] 0 allowShift is64 e).bind fun (cs, kc) =>
+                  match cs with
+                  | [_, k1] =>
+                      let step : Aff2 := ⟨⟨1, sgn * k1, 0, 1⟩, sgn * kc, 0⟩
+                      some (step.comp cur)
+                  | _ => none
+              else if slotEq (reg, idx) s1 then
+                (parseAffEx [s0, s1] 1 allowShift is64 e).bind fun (cs, kc) =>
+                  match cs with
+                  | [k0, _] =>
+                      let step : Aff2 := ⟨⟨1, 0, sgn * k0, 1⟩, 0, sgn * kc⟩
+                      some (step.comp cur)
+                  | _ => none
+              else none
+        | _ => none) (some Aff2.id)
+    match res with
+    | some aff => if aff.m.det == 1 && aff != Aff2.id then some aff else none
+    | none => none
+
+/-- construct the elementary 4x4 shear matrix & affine offset `s_dst += sum_{q != dst} c_q * s_q + kc`. -/
+private def elemAff4 (dst : Nat) (c0 c1 c2 c3 kc : Int) : Aff4 :=
+  match dst with
+  | 0 => ⟨⟨⟨1, c1, 0, 1⟩, ⟨c2, c3, 0, 0⟩, Mat2.zero, Mat2.id⟩, kc, 0, 0, 0⟩
+  | 1 => ⟨⟨⟨1, 0, c0, 1⟩, ⟨0, 0, c2, c3⟩, Mat2.zero, Mat2.id⟩, 0, kc, 0, 0⟩
+  | 2 => ⟨⟨Mat2.id, Mat2.zero, ⟨c0, c1, 0, 0⟩, ⟨1, c3, 0, 1⟩⟩, 0, 0, kc, 0⟩
+  | _ => ⟨⟨Mat2.id, Mat2.zero, ⟨0, 0, c0, c1⟩, ⟨1, 0, c2, 1⟩⟩, 0, 0, 0, kc⟩
+
+/-- fold a coupled 4-slot reversible shear sequence into a certified unimodular `Aff4` (`inv * fwd = I`). -/
+private def foldAff4 (D : Decl) (s0 s1 s2 s3 : String × List Ex) (sts : List St) : Option Aff4 :=
+  let r0 := D.reg s0.1; let r1 := D.reg s1.1; let r2 := D.reg s2.1; let r3 := D.reg s3.1
+  if !(r0.ring == r1.ring && r0.ring == r2.ring && r0.ring == r3.ring &&
+       r0.type == r1.type && r0.type == r2.type && r0.type == r3.type && isWholeSl2Reg r0) then none
+  else
+    let allowShift := r0.ring.lo == 0
+    let is64 := r0.ring.m == 2 ^ 64
+    let slots := [s0, s1, s2, s3]
+    let res := sts.foldl (fun acc st =>
+      acc.bind fun (fwd, inv) =>
+        match st with
+        | .act o reg idx e =>
+            if o != .add && o != .sub then none
+            else
+              let sgn : Int := if o == .add then 1 else -1
+              let dstOpt : Option Nat :=
+                if slotEq (reg, idx) s0 then some 0
+                else if slotEq (reg, idx) s1 then some 1
+                else if slotEq (reg, idx) s2 then some 2
+                else if slotEq (reg, idx) s3 then some 3
+                else none
+              dstOpt.bind fun dst =>
+                (parseAffEx slots dst allowShift is64 e).bind fun (cs, kc) =>
+                  match cs with
+                  | [c0, c1, c2, c3] =>
+                      let ef := elemAff4 dst (sgn * c0) (sgn * c1) (sgn * c2) (sgn * c3) (sgn * kc)
+                      let eb := elemAff4 dst (-sgn * c0) (-sgn * c1) (-sgn * c2) (-sgn * c3) (-sgn * kc)
+                      some (ef.comp fwd, inv.comp eb)
+                  | _ => none
+        | _ => none) (some (Aff4.id, Aff4.id))
+    match res with
+    | some (fwd, inv) =>
+        if inv.m.mul fwd.m == Mat4.id && fwd.m.mul inv.m == Mat4.id && fwd != Aff4.id then some fwd
+        else none
+    | none => none
+
+/-- recognize a 2-channel `SL(2)` / affine `ASL(2)`, paired block-diagonal `SL(2)×SL(2)` (sequential or interleaved),
+    or coupled `4×4` symplectic Koopman shear sequence. -/
+def St.sl2BlockStep (D : Decl) (s : St) : Option Sl2Block :=
+  let flat := s.flat
+  if flat.length < 2 then none
+  else
+    let rec collectSlots (l : List St) (acc : List (String × List Ex)) : Option (List (String × List Ex)) :=
+      match l with
+      | [] => some acc
+      | .act o a i _ :: rest =>
+          if o != .add && o != .sub then none
+          else if acc.any (slotEq (a, i)) then collectSlots rest acc
+          else if acc.length ≥ 4 then none
+          else if acc.all (slotDisjoint (a, i)) then collectSlots rest (acc ++ [(a, i)])
+          else none
+      | _ => none
+    match collectSlots flat [] with
+    | some [s0, s1] =>
+        (foldAff2 D s0 s1 flat).map fun aff => .single s0.1 s0.2 s1.1 s1.2 aff
+    | some [s0, s1, s2, s3] =>
+        let tryPairing (p0 p1 q0 q1 : String × List Ex) : Option Sl2Block :=
+          let sts1 := flat.filter fun st => match st with | .act _ a i _ => slotEq (a, i) p0 || slotEq (a, i) p1 | _ => false
+          let sts2 := flat.filter fun st => match st with | .act _ a i _ => slotEq (a, i) q0 || slotEq (a, i) q1 | _ => false
+          if sts1.length < 2 || sts2.length < 2 then none
+          else
+            (foldAff2 D p0 p1 sts1).bind fun aff1 =>
+            (foldAff2 D q0 q1 sts2).map fun aff2 =>
+              .pair p0.1 p0.2 p1.1 p1.2 aff1 q0.1 q0.2 q1.1 q1.2 aff2
+        (tryPairing s0 s1 s2 s3).orElse fun _ =>
+        (tryPairing s0 s2 s1 s3).orElse fun _ =>
+        (tryPairing s0 s3 s1 s2).orElse fun _ =>
+          (foldAff4 D s0 s1 s2 s3 flat).map fun aff4 => .coupled s0 s1 s2 s3 aff4
+    | _ => none
+
+/-- recognize a loop-invariant `SL(2)` / `ASL(2)` / paired `SL(2)×SL(2)` / coupled `4×4` symplectic Koopman loop
+    `each x < n { body }` eligible for `O(1)` compile-time or `O(log K)` runtime binary matrix exponentiation. -/
+def St.sl2BlockLoopInfo (D : Decl) (x : String) (n : Ex) (body : St) : Option Sl2Block :=
+  match body.sl2BlockStep D with
+  | none => none
+  | some blk =>
+      let slots : List (String × List Ex) :=
+        match blk with
+        | .single a i b j _ => [(a, i), (b, j)]
+        | .pair a1 i1 b1 j1 _ a2 i2 b2 j2 _ => [(a1, i1), (b1, j1), (a2, i2), (b2, j2)]
+        | .coupled s0 s1 s2 s3 _ => [s0, s1, s2, s3]
+      let regs := slots.map (·.1)
+      let okSlots := slots.all fun (_, idx) =>
+        !(namess idx).contains x && regs.all fun r => !(readss idx).contains r
+      let okN := regs.all fun r => !n.reads.contains r
+      if okSlots && okN then some blk else none
+
+/-- positive control: `St.sl2BlockLoopInfo` recognizes an interleaved paired `4×4` symplectic/Givens/Koopman
+    `SL(2)×SL(2)` loop (including shift-shear & Q10-style modular affine offset) at `K = 1024`,
+    and `Mat2Pair.powMod` cancels identically with `Mat2Pair.inv` mod `2^64`. -/
+theorem sl2_block_recognizes_koopman :
+    let D : Decl := [
+      ⟨"x1", ⟨0, 2^64⟩, ["i"], none, "uint64_t", "w->x1[$i]"⟩,
+      ⟨"x2", ⟨0, 2^64⟩, ["i"], none, "uint64_t", "w->x2[$i]"⟩,
+      ⟨"y1", ⟨0, 2^64⟩, ["i"], none, "uint64_t", "w->y1[$i]"⟩,
+      ⟨"y2", ⟨0, 2^64⟩, ["i"], none, "uint64_t", "w->y2[$i]"⟩
+    ]
+    let body : St :=
+      .seq (.act .add "x1" [.var "i"] (.seen "+" [.seen "*" [.num 312, .at "x2" [.var "i"]], .num 7]))
+      (.seq (.act .add "y1" [.var "i"] (.seen "<<" [.at "y2" [.var "i"], .num 2]))
+      (.seq (.act .sub "x2" [.var "i"] (.seen "*" [.num 571, .at "x1" [.var "i"]]))
+            (.act .add "y2" [.var "i"] (.at "y1" [.var "i"]))))
+    let m1 : Mat2 := ⟨1, 312, -571, -178151⟩
+    let m2 : Mat2 := ⟨1, 4, 1, 5⟩
+    let aff1 : Aff2 := ⟨m1, 7, -3997⟩
+    let aff2 : Aff2 := ⟨m2, 0, 0⟩
+    let p : Mat2Pair := ⟨m1, m2⟩
+    body.sl2BlockLoopInfo D "t" (.num 1024) =
+      some (.pair "x1" [.var "i"] "x2" [.var "i"] aff1 "y1" [.var "i"] "y2" [.var "i"] aff2) ∧
+    (p.inv.powMod 1024 (2 ^ 64)).mulMod (p.powMod 1024 (2 ^ 64)) (2 ^ 64) = Mat2Pair.id := by
+  refine ⟨rfl, ?_⟩
+  have h1 : (⟨1, 312, -571, -178151⟩ : Mat2).det = 1 := by decide
+  have h2 : (⟨1, 4, 1, 5⟩ : Mat2).det = 1 := by decide
+  unfold Mat2Pair.mulMod Mat2Pair.powMod Mat2Pair.inv Mat2Pair.id
+  dsimp only
+  rw [sl2_powMod_eq, sl2_powMod_eq, sl2_powMod_eq, sl2_powMod_eq,
+      sl2_mulMod_eq, sl2_mulMod_eq,
+      sl2_pow_inv_cancel _ h1 1024, sl2_pow_inv_cancel _ h2 1024]
+  decide
+
+/-- positive control: `St.sl2BlockLoopInfo` recognizes a coupled `4×4` symplectic Koopman block
+    where `(y1, y2)` receives a cross-channel shear from `(x1, x2)`. -/
+theorem sl2_block_recognizes_coupled4 :
+    let D : Decl := [
+      ⟨"x1", ⟨0, 2^64⟩, ["i"], none, "uint64_t", "w->x1[$i]"⟩,
+      ⟨"x2", ⟨0, 2^64⟩, ["i"], none, "uint64_t", "w->x2[$i]"⟩,
+      ⟨"y1", ⟨0, 2^64⟩, ["i"], none, "uint64_t", "w->y1[$i]"⟩,
+      ⟨"y2", ⟨0, 2^64⟩, ["i"], none, "uint64_t", "w->y2[$i]"⟩
+    ]
+    let body : St :=
+      .seq (.act .add "x1" [.var "i"] (.at "x2" [.var "i"]))
+      (.seq (.act .add "x2" [.var "i"] (.at "x1" [.var "i"]))
+      (.seq (.act .add "y1" [.var "i"] (.seen "+" [.at "y2" [.var "i"], .at "x1" [.var "i"]]))
+            (.act .add "y2" [.var "i"] (.at "y1" [.var "i"]))))
+    (body.sl2BlockLoopInfo D "t" (.num 1024)).isSome = true := by
+  decide
+
+/-- negative control: `St.sl2BlockLoopInfo` strictly refuses nonlinear right-shift (`>>`, `shrl`) Givens steps. -/
+theorem sl2_block_refuses_nonlinear :
+    let D : Decl := [
+      ⟨"a", ⟨-2^63, 2^64⟩, ["i"], none, "int64_t", "w->a[$i]"⟩,
+      ⟨"b", ⟨-2^63, 2^64⟩, ["i"], none, "int64_t", "w->b[$i]"⟩
+    ]
+    let body : St :=
+      .seq (.act .add "a" [.var "i"] (.seen ">>" [.seen "*" [.at "b" [.var "i"], .num 312], .num 10]))
+           (.act .sub "b" [.var "i"] (.seen ">>" [.seen "*" [.at "a" [.var "i"], .num 571], .num 10]))
+    body.sl2BlockLoopInfo D "t" (.num 16) = none := by
+  decide
+
+/-! ### wave d-a1: `rungs` `O(log Δt)` linear-shift jump fusion & active-bit equivalence theorems -/
+
+/-- bit-test `rungs` linear accumulation: sums `rate * 2^j` over all `j < b` where bit `j` of `delta` is 1. -/
+def rungsLinearSum (rate delta : Nat) : Nat → Nat
+  | 0 => 0
+  | b + 1 => rungsLinearSum rate delta b + (if (delta / 2 ^ b) % 2 = 1 then rate * 2 ^ b else 0)
+
+private theorem mod_pow2_succ (delta b : Nat) :
+    delta % 2 ^ (b + 1) = (delta / 2 ^ b) % 2 * 2 ^ b + delta % 2 ^ b := by
+  have hpb : 0 < 2 ^ b := Nat.pow_pos (by decide)
+  have hpb1 : 2 ^ (b + 1) = 2 * 2 ^ b := by rw [Nat.pow_succ, Nat.mul_comm]
+  have hd : 2 ^ b * (delta / 2 ^ b) + delta % 2 ^ b = delta := Nat.div_add_mod delta (2 ^ b)
+  have hq : 2 * ((delta / 2 ^ b) / 2) + (delta / 2 ^ b) % 2 = delta / 2 ^ b := Nat.div_add_mod (delta / 2 ^ b) 2
+  have hrem_lt : (delta / 2 ^ b) % 2 * 2 ^ b + delta % 2 ^ b < 2 ^ (b + 1) := by
+    have h1 : (delta / 2 ^ b) % 2 < 2 := Nat.mod_lt _ (by decide)
+    have h2 : delta % 2 ^ b < 2 ^ b := Nat.mod_lt _ hpb
+    rw [hpb1]
+    cases hmod : (delta / 2 ^ b) % 2 with
+    | zero => simp; omega
+    | succ k =>
+      have hk : k = 0 := by omega
+      subst hk; simp; omega
+  have hsplit : delta = 2 ^ (b + 1) * ((delta / 2 ^ b) / 2) + ((delta / 2 ^ b) % 2 * 2 ^ b + delta % 2 ^ b) := by
+    calc delta = 2 ^ b * (delta / 2 ^ b) + delta % 2 ^ b := hd.symm
+      _ = 2 ^ b * (2 * ((delta / 2 ^ b) / 2) + (delta / 2 ^ b) % 2) + delta % 2 ^ b := by rw [hq]
+      _ = (2 * 2 ^ b) * ((delta / 2 ^ b) / 2) + ((delta / 2 ^ b) % 2 * 2 ^ b + delta % 2 ^ b) := by
+            rw [Nat.mul_add, ← Nat.mul_assoc, Nat.mul_comm (2 ^ b) 2, Nat.mul_comm (2 ^ b) ((delta / 2 ^ b) % 2), Nat.add_assoc]
+      _ = 2 ^ (b + 1) * ((delta / 2 ^ b) / 2) + ((delta / 2 ^ b) % 2 * 2 ^ b + delta % 2 ^ b) := by rw [← hpb1]
+  conv => lhs; rw [hsplit]
+  rw [Nat.mul_add_mod, Nat.mod_eq_of_lt hrem_lt]
+
+/-- `rungs` bit-test accumulation of `rate << j` over `j < b` equals `rate * (delta % 2^b)` identically over `Nat`. -/
+theorem rungs_linear_sum_eq (rate delta : Nat) : ∀ b : Nat,
+    rungsLinearSum rate delta b = rate * (delta % 2 ^ b)
+  | 0 => by simp [rungsLinearSum, Nat.mod_one]
+  | b + 1 => by
+      simp only [rungsLinearSum, rungs_linear_sum_eq rate delta b, mod_pow2_succ delta b]
+      by_cases h : (delta / 2 ^ b) % 2 = 1
+      · simp only [h, ite_true, Nat.one_mul, Nat.mul_add, Nat.add_comm]
+      · have h0 : (delta / 2 ^ b) % 2 = 0 := by
+          have := Nat.mod_lt (delta / 2 ^ b) (by decide : 0 < 2); omega
+        rw [h0]; simp
+
+/-- exact `O(1)` linear-shift `rungs` collapse theorem:
+    summing `rate << j` over all active bits `j < b` of `delta` mod `2^W` equals `(x + rate * (delta % 2^b)) % 2^W`,
+    and whenever `W ≤ b` (e.g. `W = 32, b = 63`) reduces directly to `(x + rate * (delta % 2^W)) % 2^W`. -/
+theorem rungs_linear_jump_exact (x rate delta b W : Nat) :
+    (x + rungsLinearSum rate delta b) % 2 ^ W = (x + rate * (delta % 2 ^ b)) % 2 ^ W ∧
+    (W ≤ b → (x + rungsLinearSum rate delta b) % 2 ^ W = (x + rate * (delta % 2 ^ W)) % 2 ^ W) := by
+  rw [rungs_linear_sum_eq]
+  refine ⟨rfl, fun hle => ?_⟩
+  have hpow : 2 ^ b = 2 ^ W * 2 ^ (b - W) := by rw [← Nat.pow_add]; congr 1; omega
+  have hmod : (delta % 2 ^ b) % 2 ^ W = delta % 2 ^ W := by
+    rw [hpow, Nat.mod_mul_right_mod]
+  have hmul : (rate * (delta % 2 ^ b)) % 2 ^ W = (rate * (delta % 2 ^ W)) % 2 ^ W := by
+    rw [Nat.mul_mod, hmod, Nat.mul_mod rate (delta % 2 ^ W), Nat.mod_mod]
+  rw [Nat.add_mod, hmul, ← Nat.add_mod]
+
+/-- exact forward + backward modular cancellation of `O(1)` linear-shift `rungs` jump over `Z / 2^W Z`. -/
+theorem rungs_linear_jump_cancel (x rate delta b W : Nat) (hx : x < 2 ^ W) :
+    let fwd := (x + rungsLinearSum rate delta b) % 2 ^ W
+    let step := (rate * (delta % 2 ^ b)) % 2 ^ W
+    (fwd + (2 ^ W - step)) % 2 ^ W = x := by
+  intro fwd step
+  have hpow : 0 < 2 ^ W := Nat.pow_pos (by decide)
+  have hstep_le : step ≤ 2 ^ W := Nat.le_of_lt (Nat.mod_lt _ hpow)
+  have hfwd : fwd = (x + step) % 2 ^ W := by
+    dsimp only [fwd, step]
+    rw [rungs_linear_sum_eq]
+    simp [Nat.add_mod]
+  rw [hfwd, Nat.add_mod, Nat.mod_mod, ← Nat.add_mod, Nat.add_assoc]
+  have hcancel : step + (2 ^ W - step) = 2 ^ W := by omega
+  rw [hcancel, Nat.add_mod_right, Nat.mod_eq_of_lt hx]
+
+/-- active set bit indices of `delta` below `b` in strictly ascending order (visited by `ctz` forward, `clz` backward). -/
+def activeBits (delta : Nat) : Nat → List Nat
+  | 0 => []
+  | b + 1 => activeBits delta b ++ (if (delta / 2 ^ b) % 2 = 1 then [b] else [])
+
+def rungsFoldFwd (f : Nat → α → α) (delta : Nat) : Nat → α → α
+  | 0, w => w
+  | b + 1, w =>
+      let w' := rungsFoldFwd f delta b w
+      if (delta / 2 ^ b) % 2 = 1 then f b w' else w'
+
+def rungsFoldBwd (g : Nat → α → α) (delta : Nat) : Nat → α → α
+  | 0, w => w
+  | b + 1, w =>
+      let w' := if (delta / 2 ^ b) % 2 = 1 then g b w else w
+      rungsFoldBwd g delta b w'
+
+private theorem rungsFoldFwd_eq_activeBits (f : Nat → α → α) (delta : Nat) : ∀ (b : Nat) (w : α),
+    rungsFoldFwd f delta b w = (activeBits delta b).foldl (fun acc j => f j acc) w
+  | 0, _ => rfl
+  | b + 1, w => by
+      simp only [rungsFoldFwd, activeBits, List.foldl_append, rungsFoldFwd_eq_activeBits f delta b w]
+      split <;> simp
+
+private theorem rungsFoldBwd_eq_activeBits (g : Nat → α → α) (delta : Nat) : ∀ (b : Nat) (w : α),
+    rungsFoldBwd g delta b w = (activeBits delta b).reverse.foldl (fun acc j => g j acc) w
+  | 0, _ => rfl
+  | b + 1, w => by
+      simp only [rungsFoldBwd, activeBits, List.reverse_append, List.foldl_append]
+      split <;> simp [rungsFoldBwd_eq_activeBits g delta b]
+
+/-- exact active-bit `ctz`/`clz` rungs equivalence & forward/backward cancellation theorem. -/
+theorem rungs_active_bits_cancel (f g : Nat → α → α) (hinv : ∀ j w, g j (f j w) = w)
+    (delta b : Nat) (w : α) :
+    rungsFoldBwd g delta b (rungsFoldFwd f delta b w) = w ∧
+    (activeBits delta b).reverse.foldl (fun acc j => g j acc)
+      ((activeBits delta b).foldl (fun acc j => f j acc) w) = w := by
+  have hlist : ∀ (l : List Nat) (x : α),
+      l.reverse.foldl (fun acc j => g j acc) (l.foldl (fun acc j => f j acc) x) = x := by
+    intro l
+    induction l with
+    | nil => intro x; rfl
+    | cons j rest ih =>
+      intro x
+      simp only [List.foldl_cons, List.reverse_cons, List.foldl_append, List.foldl_nil]
+      rw [ih (f j x), hinv j x]
+  rw [rungsFoldFwd_eq_activeBits, rungsFoldBwd_eq_activeBits]
+  exact ⟨hlist (activeBits delta b) w, hlist (activeBits delta b) w⟩
+
+/-- recognize a `rungs j of delta { inner }` AST (`each u j < 63 { when ((delta >> j) & 1) { inner } }`). -/
+def St.rungsInfo (x : String) (bound : Ex) (body : St) : Option (Ex × St) :=
+  match bound with
+  | .num 63 =>
+      match body.flat with
+      | [.when (.seen "&" [.seen ">>" [delta, .var y], .num 1]) inner]
+      | [.when (.seen "&" [.num 1, .seen ">>" [delta, .var y]]) inner] =>
+          if y == x && !delta.names.contains x then some (delta, inner) else none
+      | _ => none
+  | _ => none
+
+/-- recognize a linear shift expression `(base << j)` (optionally masked to `32` bits or guarded by `j < K ? ... : 0`),
+    returning `(base, effectiveBitCap)`. -/
+def Ex.rungsShiftBase (j : String) (wBits : Nat) : Ex → Option (Ex × Nat)
+  | .seen "<<" [base, .var y] =>
+      if y == j && !base.names.contains j then some (base, min 63 wBits) else none
+  | .seen "shll" [base, .var y] =>
+      if y == j && wBits == 64 && !base.names.contains j then some (base, 63) else none
+  | .seen "&" [lhs, .num mask] | .seen "&" [.num mask, lhs] =>
+      if wBits == 32 && mask == 4294967295 then lhs.rungsShiftBase j wBits else none
+  | .seen "?" [.seen "<" [.var y, .num k], thenE, .num 0] =>
+      if y == j && 1 ≤ k && k ≤ 63 then
+        (thenE.rungsShiftBase j wBits).map fun (base, cap) => (base, min k.toNat cap)
+      else none
+  | _ => none
+
+/-- whether a `rungs` expression is statically bounded to `j < 32` (enabling 32-bit `glean_ctz32`/`glean_clz32` mask). -/
+def Ex.rungsCap32 (j : String) : Ex → Bool
+  | .seen "?" [.seen "<" [.var y, .num k], _, .num 0] => y == j && 1 ≤ k && k ≤ 32
+  | _ => false
+
 end glean
 
 #print axioms glean.barrett_mod_general
@@ -3966,3 +4855,21 @@ end glean
 #print axioms glean.lop3_pattern_suite
 #print axioms glean.warp_bfly_same_warp
 #print axioms glean.shared_quad_aligned
+#print axioms glean.sl2_pair_pow_eq
+#print axioms glean.sl2_pair_powMod_eq
+#print axioms glean.sl2_pair_pow_inv_cancel
+#print axioms glean.sl2_pair_apply_pow
+#print axioms glean.aff2_comp_assoc
+#print axioms glean.aff2_inv_left
+#print axioms glean.aff2_powMod_eq
+#print axioms glean.aff2_pow_inv_cancel
+#print axioms glean.mat4_mul_assoc
+#print axioms glean.mat4_powMod_eq
+#print axioms glean.mat4_pow_inv_cancel
+#print axioms glean.sl2_block_recognizes_koopman
+#print axioms glean.sl2_block_recognizes_coupled4
+#print axioms glean.sl2_block_refuses_nonlinear
+#print axioms glean.rungs_linear_sum_eq
+#print axioms glean.rungs_linear_jump_exact
+#print axioms glean.rungs_linear_jump_cancel
+#print axioms glean.rungs_active_bits_cancel
