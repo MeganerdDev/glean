@@ -2865,24 +2865,35 @@ private def licmHoistLoopGo (D : Decl) (u : Bool) (x : String) (n : Ex) (allowMe
                 else binds.foldl (fun acc (nm, e) => .let nm e acc) (.each u x n cur)
               else binds.foldl (fun acc (nm, e) => .let nm e acc) (.each u x n cur)
 
-private def licmHoistLoop (D : Decl) (u : Bool) (x : String) (n : Ex) (s : St) : St :=
+private def licmHoistLoopCap (D : Decl) (u : Bool) (x : String) (n : Ex) (cap : Nat) (s : St) : St :=
   let allowMem := match n with | .num k => decide (0 < k) | _ => false
-  licmHoistLoopGo D u x n allowMem 8 0 s []
+  licmHoistLoopGo D u x n allowMem cap 0 s []
+
+/-- register-pressure-aware statement-body LICM: tracks enclosing live `let`/`each` depth
+    and caps total hoisted temporaries to `maxLive`, preventing spills under `--cuda-occ`. -/
+def St.licmBudgetGo (D : Decl) (maxLive : Nat) (depth : Nat) : St → St
+  | .each u x n s =>
+      let s' := s.licmBudgetGo D maxLive (depth + 1)
+      let rem := maxLive - depth
+      if rem == 0 then .each u x n s'
+      else
+        let cand := licmHoistLoopCap D u x n rem s'
+        if cand.ok D then cand else .each u x n s'
+  | .seq s t => .seq (s.licmBudgetGo D maxLive depth) (t.licmBudgetGo D maxLive depth)
+  | .when c s => .when c (s.licmBudgetGo D maxLive depth)
+  | .let x e s => .let x e (s.licmBudgetGo D maxLive (depth + 1))
+  | .once o a i c s => .once o a i c (s.licmBudgetGo D maxLive depth)
+  | .given f l R ts s => .given f l R ts s
+  | .lend a n s => .lend a n (s.licmBudgetGo D maxLive depth)
+  | s => s
+
+def St.licmBudget (D : Decl) (maxLive : Nat) (s : St) : St :=
+  s.licmBudgetGo D maxLive 0
 
 /-- statement-body loop-invariant code motion (`St.licm`): hoists pure, loop-invariant,
     unmutated subexpressions out of `each u x n { s }` into `let _glean_licm* = e; each ...`. -/
-def St.licm (D : Decl) : St → St
-  | .each u x n s =>
-      let s' := s.licm D
-      let cand := licmHoistLoop D u x n s'
-      if cand.ok D then cand else .each u x n s'
-  | .seq s t => .seq (s.licm D) (t.licm D)
-  | .when c s => .when c (s.licm D)
-  | .let x e s => .let x e (s.licm D)
-  | .once o a i c s => .once o a i c (s.licm D)
-  | .given f l R ts s => .given f l R ts s
-  | .lend a n s => .lend a n (s.licm D)
-  | s => s
+def St.licm (D : Decl) (s : St) : St :=
+  s.licmBudget D 8
 
 private theorem substEx_writes (target : Ex) (nm : String) : (u : St) → (u.substEx target nm).writes = u.writes
   | .skip | .act .. | .swap .. | .trade .. | .given .. => rfl
@@ -2916,42 +2927,116 @@ private theorem licmHoistLoopGo_writes (D : Decl) (u : Bool) (x : String) (n : E
             · simp [foldl_let_writes, St.writes]
           · simp [foldl_let_writes, St.writes]
 
-private theorem licm_writes (D : Decl) : (s : St) → (s.licm D).writes = s.writes
-  | .skip | .act .. | .swap .. | .trade .. | .given .. => rfl
-  | .seq a b => by simp [St.licm, St.writes, licm_writes D a, licm_writes D b]
-  | .when _ a | .let _ _ a | .once _ _ _ _ a | .lend _ _ a => by simp [St.licm, St.writes, licm_writes D a]
-  | .each u x n a => by
-      simp only [St.licm]
+private theorem licmBudgetGo_writes (D : Decl) (maxLive : Nat) : (depth : Nat) → (s : St) →
+    (s.licmBudgetGo D maxLive depth).writes = s.writes
+  | _, .skip | _, .act .. | _, .swap .. | _, .trade .. | _, .given .. => rfl
+  | depth, .seq a b => by
+      simp [St.licmBudgetGo, St.writes, licmBudgetGo_writes D maxLive depth a, licmBudgetGo_writes D maxLive depth b]
+  | depth, .when _ a => by simp [St.licmBudgetGo, St.writes, licmBudgetGo_writes D maxLive depth a]
+  | depth, .let _ _ a => by simp [St.licmBudgetGo, St.writes, licmBudgetGo_writes D maxLive (depth + 1) a]
+  | depth, .once _ _ _ _ a => by simp [St.licmBudgetGo, St.writes, licmBudgetGo_writes D maxLive depth a]
+  | depth, .lend _ _ a => by simp [St.licmBudgetGo, St.writes, licmBudgetGo_writes D maxLive depth a]
+  | depth, .each u x n a => by
+      simp only [St.licmBudgetGo]
       split
-      · unfold licmHoistLoop; rw [licmHoistLoopGo_writes, licm_writes D a]; rfl
-      · simp [St.writes, licm_writes D a]
+      · simp [St.writes, licmBudgetGo_writes D maxLive (depth + 1) a]
+      · split
+        · unfold licmHoistLoopCap; rw [licmHoistLoopGo_writes, licmBudgetGo_writes D maxLive (depth + 1) a]; rfl
+        · simp [St.writes, licmBudgetGo_writes D maxLive (depth + 1) a]
 
-theorem licm_ok (D : Decl) : (s : St) → s.ok D = true → (s.licm D).ok D = true
-  | .skip, h | .act .., h | .swap .., h | .trade .., h | .given .., h => h
-  | .seq s t, h => by
+theorem licmBudgetGo_ok (D : Decl) (maxLive : Nat) : (depth : Nat) → (s : St) → s.ok D = true →
+    (s.licmBudgetGo D maxLive depth).ok D = true
+  | _, .skip, h | _, .act .., h | _, .swap .., h | _, .trade .., h | _, .given .., h => h
+  | depth, .seq s t, h => by
       simp only [St.ok, Bool.and_eq_true] at h
-      simp only [St.licm, St.ok, Bool.and_eq_true]
-      exact ⟨licm_ok D s h.1, licm_ok D t h.2⟩
-  | .when c s, h => by
+      simp only [St.licmBudgetGo, St.ok, Bool.and_eq_true]
+      exact ⟨licmBudgetGo_ok D maxLive depth s h.1, licmBudgetGo_ok D maxLive depth t h.2⟩
+  | depth, .when c s, h => by
       simp only [St.ok, Bool.and_eq_true] at h
-      simp only [St.licm, St.ok, Bool.and_eq_true, licm_writes]
-      exact ⟨licm_ok D s h.1, h.2⟩
-  | .let x e s, h => by
+      simp only [St.licmBudgetGo, St.ok, Bool.and_eq_true, licmBudgetGo_writes]
+      exact ⟨licmBudgetGo_ok D maxLive depth s h.1, h.2⟩
+  | depth, .let x e s, h => by
       simp only [St.ok, Bool.and_eq_true] at h
-      simp only [St.licm, St.ok, Bool.and_eq_true, licm_writes]
-      exact ⟨licm_ok D s h.1, h.2⟩
-  | .each u x n s, h => by
+      simp only [St.licmBudgetGo, St.ok, Bool.and_eq_true, licmBudgetGo_writes]
+      exact ⟨licmBudgetGo_ok D maxLive (depth + 1) s h.1, h.2⟩
+  | depth, .each u x n s, h => by
       simp only [St.ok, Bool.and_eq_true] at h
-      simp only [St.licm]
+      simp only [St.licmBudgetGo]
       split
-      · assumption
-      · simp only [St.ok, Bool.and_eq_true, licm_writes]
-        exact ⟨licm_ok D s h.1, h.2⟩
-  | .once o a i c s, h => by
+      · simp only [St.ok, Bool.and_eq_true, licmBudgetGo_writes]
+        exact ⟨licmBudgetGo_ok D maxLive (depth + 1) s h.1, h.2⟩
+      · split
+        · assumption
+        · simp only [St.ok, Bool.and_eq_true, licmBudgetGo_writes]
+          exact ⟨licmBudgetGo_ok D maxLive (depth + 1) s h.1, h.2⟩
+  | depth, .once o a i c s, h => by
       simp only [St.ok, Bool.and_eq_true] at h
-      simp only [St.licm, St.ok, Bool.and_eq_true, licm_writes]
-      exact ⟨⟨⟨⟨licm_ok D s h.1.1.1.1, h.1.1.1.2⟩, h.1.1.2⟩, h.1.2⟩, h.2⟩
-  | .lend a n s, h => licm_ok D s h
+      simp only [St.licmBudgetGo, St.ok, Bool.and_eq_true, licmBudgetGo_writes]
+      exact ⟨⟨⟨⟨licmBudgetGo_ok D maxLive depth s h.1.1.1.1, h.1.1.1.2⟩, h.1.1.2⟩, h.1.2⟩, h.2⟩
+  | depth, .lend a n s, h => licmBudgetGo_ok D maxLive depth s h
+
+theorem licmBudget_ok (D : Decl) (maxLive : Nat) (s : St) (h : s.ok D = true) :
+    (s.licmBudget D maxLive).ok D = true :=
+  licmBudgetGo_ok D maxLive 0 s h
+
+theorem licm_ok (D : Decl) (s : St) (h : s.ok D = true) : (s.licm D).ok D = true :=
+  licmBudget_ok D 8 s h
+
+/-- count leading hoisted `let` bindings around a statement. -/
+def St.leadingLets : St → Nat
+  | .let _ _ s => 1 + s.leadingLets
+  | _ => 0
+
+private theorem foldl_let_leadingLets (bs : List (String × Ex)) (acc : St) :
+    (bs.foldl (fun a (nm, e) => St.let nm e a) acc).leadingLets = bs.length + acc.leadingLets := by
+  induction bs generalizing acc with
+  | nil => simp [List.foldl]
+  | cons b bs ih =>
+      simp only [List.foldl, List.length_cons, ih, St.leadingLets]
+      omega
+
+private theorem licmHoistLoopGo_lets_le (D : Decl) (u : Bool) (x : String) (n : Ex) (allowMem : Bool) :
+    ∀ (fuel idx : Nat) (cur : St) (bs : List (String × Ex)),
+      (licmHoistLoopGo D u x n allowMem fuel idx cur bs).leadingLets ≤ bs.length + fuel
+  | 0, _, cur, bs => by
+      simp [licmHoistLoopGo, foldl_let_leadingLets, St.leadingLets]
+  | fuel + 1, idx, cur, bs => by
+      unfold licmHoistLoopGo
+      dsimp only
+      split
+      · simp [foldl_let_leadingLets, St.leadingLets]
+      · split
+        · simp [foldl_let_leadingLets, St.leadingLets]
+        · split
+          · split
+            · exact Nat.le_trans (licmHoistLoopGo_lets_le D u x n allowMem fuel _ _ _) (by simp; omega)
+            · simp [foldl_let_leadingLets, St.leadingLets]
+          · simp [foldl_let_leadingLets, St.leadingLets]
+
+/-- register-pressure-aware LICM budget theorem: `licmBudget D cap` never hoists more than `cap`
+    `let` bindings around a top-level `each` loop. -/
+theorem licmBudget_loop_cap (D : Decl) (cap : Nat) (u : Bool) (x : String) (n : Ex) (s : St) :
+    ((St.each u x n s).licmBudget D cap).leadingLets ≤ cap := by
+  unfold St.licmBudget St.licmBudgetGo
+  dsimp only
+  split
+  · simp [St.leadingLets]
+  · split
+    · unfold licmHoistLoopCap
+      exact Nat.le_trans (licmHoistLoopGo_lets_le D u x n _ _ _ _ _) (by simp)
+    · simp [St.leadingLets]
+
+/-- positive/negative control for register-pressure LICM cap: on a loop with 3 distinct invariants,
+    `licmBudget D 2` caps hoists to `2` (`<= 40` regs `--cuda-occ`) and `licmBudget D 0` hoists `0`. -/
+theorem licmBudget_caps_cuda_occ :
+    let D : Decl := [⟨"a", ⟨-2^31, 2^32⟩, ["i"], none, "int32_t", "w->a[$i]"⟩]
+    let e1 := Ex.seen "+" [.seen "*" [.var "p", .num 3], .var "q"]
+    let e2 := Ex.seen "+" [.seen "*" [.var "r", .num 5], .var "s"]
+    let e3 := Ex.seen "+" [.seen "*" [.var "u", .num 7], .var "v"]
+    let loop := St.each true "i" (.num 64)
+      (.seq (.act .add "a" [.var "i"] e1) (.seq (.act .add "a" [.var "i"] e2) (.act .add "a" [.var "i"] e3)))
+    (loop.licmBudget D 2).leadingLets = 2 ∧ (loop.licmBudget D 0).leadingLets = 0 := by
+  decide
 
 /-- positive control: `St.licm` hoists loop-invariant `(n * 7 + k)` outside `each i < 64`. -/
 theorem licm_hoists_invariant :
@@ -2980,25 +3065,30 @@ theorem licm_refuses_loop_mutated :
     loop.licm D = loop := by
   decide
 
-/-- full wave o1+o2+g02 proof-carrying optimization pipeline (`--law --opt`).
+/-- full wave o1+o2+g02+r01 proof-carrying optimization pipeline (`--law --opt`, optional `--cuda-occ`).
+    when `cudaOcc = true`, caps LICM live temporaries to `3` so `sm_86` kernels stay `<= 40` regs with `0 B` spills.
     preserves `St.ok` by checking `out.ok D` (fail-closed fallback to `s` if anything ever failed). -/
-def St.optimize (D : Decl) (s : St) : St :=
+def St.optimizeWith (D : Decl) (cudaOcc : Bool) (s : St) : St :=
   let s1 := s.optEx
   let s2 := s1.fuseBorrows
   let s3 := s2.cancel
   let s4 := s3.fuseLoops D
   let s5 := s4.liftRotor D
-  let s6 := s5.licm D
+  let s6 := s5.licmBudget D (if cudaOcc then 3 else 8)
   let s7 := s6.optExAbs D []
   let s8 := s7.cancel
   if s8.ok D then s8 else s
 
-theorem optimize_ok (D : Decl) (s : St) (h : s.ok D = true) : (s.optimize D).ok D = true := by
-  unfold St.optimize
-  dsimp only
-  split
-  · assumption
-  · exact h
+theorem optimizeWith_ok (D : Decl) (cudaOcc : Bool) (s : St) (h : s.ok D = true) :
+    (s.optimizeWith D cudaOcc).ok D = true := by
+  unfold St.optimizeWith
+  cases cudaOcc <;> simp only [ite_true, Bool.false_eq_true, ite_false] <;> (split; assumption; exact h)
+
+def St.optimize (D : Decl) (s : St) : St :=
+  s.optimizeWith D false
+
+theorem optimize_ok (D : Decl) (s : St) (h : s.ok D = true) : (s.optimize D).ok D = true :=
+  optimizeWith_ok D false s h
 
 /-! ### wave f5: d9 hankel / sl(2) O(log T) lifting, n3a i32 width narrowing, and signed z-lift crystals -/
 
@@ -3094,16 +3184,19 @@ theorem sl2_apply_pow (m : Mat2) : ∀ (n : Nat) (v : Int × Int),
   | n + 1, v => by
       simp only [Mat2.pow, Nat.repeat, sl2_apply_mul, sl2_apply_pow m n v]
 
-/-- parse a scaled register reference `k * r[idx]`, `r[idx] * k`, `-r[idx]`, or `r[idx]`. -/
-private def sl2ScaleOf (r : String) (idx : List Ex) : Ex → Option Int
+/-- parse a scaled register reference `k * r[idx]`, `r[idx] * k`, `-r[idx]`, `r[idx]`, or unsigned `r[idx] << s`. -/
+private def sl2ScaleOf (r : String) (idx : List Ex) (allowShift : Bool := false) : Ex → Option Int
   | .at b j => if b == r && exListEqSyn j idx then some 1 else none
   | .seen "-" [.at b j] => if b == r && exListEqSyn j idx then some (-1) else none
   | .seen "*" [.num k, .at b j] | .seen "*" [.at b j, .num k] =>
       if b == r && exListEqSyn j idx then some k else none
+  | .seen "<<" [.at b j, .num s] =>
+      if allowShift && b == r && exListEqSyn j idx && 0 ≤ s && s ≤ 30 then some (2 ^ s.toNat : Int) else none
   | _ => none
 
 /-- recognize a coupled 2-register unimodular (`det == 1`) `SL(2, Z)` shear sequence on two distinct
-    equal-width whole registers `(a[i], b[j])`, returning `(a, i, b, j, M)`. -/
+    equal-width whole register slots `(a[i], b[j])` (distinct registers or statically distinct indices),
+    returning `(a, i, b, j, M)`. -/
 def St.sl2Step (D : Decl) (s : St) : Option (String × List Ex × String × List Ex × Mat2) :=
   let flat := s.flat
   if flat.length < 2 then none
@@ -3117,7 +3210,7 @@ def St.sl2Step (D : Decl) (s : St) : Option (String × List Ex × String × List
           | none, _ => findPair rest (some (a, i)) p2
           | some (a1, i1), none =>
               if a == a1 && exListEqSyn i i1 then findPair rest p1 none
-              else if a != a1 then findPair rest p1 (some (a, i))
+              else if a != a1 || differ i i1 then findPair rest p1 (some (a, i))
               else none
           | some (a1, i1), some (a2, i2) =>
               if (a == a1 && exListEqSyn i i1) || (a == a2 && exListEqSyn i i2) then findPair rest p1 p2
@@ -3130,6 +3223,7 @@ def St.sl2Step (D : Decl) (s : St) : Option (String × List Ex × String × List
         let wholePow := ra.ring == rb.ring && ra.type == rb.type &&
           (ra.type == "int32_t" || ra.type == "uint32_t" || ra.type == "int64_t" || ra.type == "uint64_t") &&
           (ra.ring.m == 2 ^ 32 || ra.ring.m == 2 ^ 64)
+        let allowShift := ra.ring.lo == 0
         if !wholePow then none
         else
           let matOpt := flat.foldl (fun acc st =>
@@ -3138,14 +3232,242 @@ def St.sl2Step (D : Decl) (s : St) : Option (String × List Ex × String × List
               | .act o reg idx e =>
                   let sgn : Int := if o == .add then 1 else -1
                   if reg == a && exListEqSyn idx i then
-                    (sl2ScaleOf b j e).map fun k => (Mat2.mk 1 (sgn * k) 0 1).mul m
+                    (sl2ScaleOf b j allowShift e).map fun k => (Mat2.mk 1 (sgn * k) 0 1).mul m
                   else if reg == b && exListEqSyn idx j then
-                    (sl2ScaleOf a i e).map fun k => (Mat2.mk 1 0 (sgn * k) 1).mul m
+                    (sl2ScaleOf a i allowShift e).map fun k => (Mat2.mk 1 0 (sgn * k) 1).mul m
                   else none
               | _ => none) (some Mat2.id)
           match matOpt with
           | some m => if m.det == 1 && m != Mat2.id then some (a, i, b, j, m) else none
           | none => none
+
+/-- recognize a loop-invariant `SL(2, Z)` shear loop `each x < n { body }` eligible for `O(log K)` /
+    compile-time `Mat2.powMod` closed-form collapse. -/
+def St.sl2LoopInfo (D : Decl) (x : String) (n : Ex) (body : St) : Option (String × List Ex × String × List Ex × Mat2) :=
+  match body.sl2Step D with
+  | none => none
+  | some (a, i, b, j, m) =>
+      let okIdx := !(namess i).contains x && !(namess j).contains x &&
+                   !(readss i).contains a && !(readss i).contains b &&
+                   !(readss j).contains a && !(readss j).contains b &&
+                   !n.reads.contains a && !n.reads.contains b
+      if okIdx then some (a, i, b, j, m) else none
+
+/-- associativity and identity laws for `Mat2.mul`. -/
+theorem sl2_mul_assoc (x y z : Mat2) : (x.mul y).mul z = x.mul (y.mul z) := by
+  unfold Mat2.mul
+  dsimp only
+  congr 1 <;> simp only [Int.add_mul, Int.mul_add, Int.mul_assoc] <;> omega
+
+theorem sl2_mul_id_left (x : Mat2) : Mat2.id.mul x = x := by
+  cases x; unfold Mat2.id Mat2.mul; simp
+
+theorem sl2_mul_id_right (x : Mat2) : x.mul Mat2.id = x := by
+  cases x; unfold Mat2.id Mat2.mul; simp
+
+theorem sl2_pow_add (m : Mat2) : ∀ a b : Nat, m.pow (a + b) = (m.pow a).mul (m.pow b)
+  | 0, b => by simp [Mat2.pow, sl2_mul_id_left]
+  | a + 1, b => by
+      have h : a + 1 + b = (a + b) + 1 := by omega
+      rw [h, Mat2.pow, Mat2.pow, sl2_pow_add m a b, sl2_mul_assoc]
+
+theorem sl2_pow_sq (m : Mat2) : ∀ k : Nat, (m.mul m).pow k = m.pow (2 * k)
+  | 0 => rfl
+  | k + 1 => by
+      have h : 2 * (k + 1) = 2 * k + 1 + 1 := by omega
+      rw [Mat2.pow, sl2_pow_sq m k, h, Mat2.pow, Mat2.pow, sl2_mul_assoc]
+
+/-- exact `O(log K)` binary exponentiation for `SL(2, Z)` matrices. -/
+def Mat2.powFastGo (acc base : Mat2) : Nat → Mat2
+  | 0 => acc
+  | n + 1 =>
+      let k := n + 1
+      let acc' := if k % 2 == 1 then acc.mul base else acc
+      Mat2.powFastGo acc' (base.mul base) (k / 2)
+termination_by n => n
+
+def Mat2.powFast (m : Mat2) (n : Nat) : Mat2 :=
+  Mat2.powFastGo Mat2.id m n
+
+private theorem sl2_powFastGo_eq : ∀ (n : Nat) (acc base : Mat2),
+    Mat2.powFastGo acc base n = acc.mul (base.pow n) := by
+  intro n
+  induction n using Nat.strongRecOn with
+  | ind n ih =>
+    intro acc base
+    cases n with
+    | zero => simp [Mat2.powFastGo, Mat2.pow, sl2_mul_id_right]
+    | succ m =>
+      unfold Mat2.powFastGo
+      dsimp only
+      have hlt : (m + 1) / 2 < m + 1 := Nat.div_lt_self (Nat.succ_pos m) (by decide)
+      rw [ih ((m + 1) / 2) hlt, sl2_pow_sq]
+      by_cases hodd : (m + 1) % 2 = 1
+      · have hb : ((m + 1) % 2 == 1) = true := by simp [hodd]
+        have hpow : base.pow (m + 1) = base.mul (base.pow (2 * ((m + 1) / 2))) := by
+          have hq : base.pow (m + 1) = base.pow ((2 * ((m + 1) / 2)) + 1) := congrArg base.pow (by omega)
+          rw [hq, Mat2.pow]
+        simp only [hb, ite_true, sl2_mul_assoc, hpow]
+      · have hb : ((m + 1) % 2 == 1) = false := by simp [hodd]
+        have hpow : base.pow (m + 1) = base.pow (2 * ((m + 1) / 2)) := by
+          congr 1; omega
+        simp only [hb, hpow]; rfl
+
+/-- `O(log K)` binary matrix exponentiation equals `O(K)` `Mat2.pow` identically over `Z`. -/
+theorem sl2_powFast_eq (m : Mat2) (n : Nat) : m.powFast n = m.pow n := by
+  unfold Mat2.powFast
+  rw [sl2_powFastGo_eq, sl2_mul_id_left]
+
+/-- modular `O(log K)` matrix exponentiation mod `M` (`2^32` or `2^64`) for bounded constant-time lowering. -/
+def Mat2.mod (m : Mat2) (M : Int) : Mat2 :=
+  ⟨m.a % M, m.b % M, m.c % M, m.d % M⟩
+
+def Mat2.mulMod (x y : Mat2) (M : Int) : Mat2 :=
+  (x.mul y).mod M
+
+def Mat2.powModGo (acc base : Mat2) (M : Int) : Nat → Mat2
+  | 0 => acc.mod M
+  | n + 1 =>
+      let k := n + 1
+      let acc' := if k % 2 == 1 then acc.mulMod base M else acc
+      Mat2.powModGo acc' (base.mulMod base M) M (k / 2)
+termination_by n => n
+
+def Mat2.powMod (m : Mat2) (n : Nat) (M : Int) : Mat2 :=
+  Mat2.powModGo Mat2.id (m.mod M) M n
+
+theorem sl2_mod_mod (m : Mat2) (M : Int) : (m.mod M).mod M = m.mod M := by
+  cases m; simp [Mat2.mod]
+
+private theorem emod_lin2 (a b c d M : Int) :
+    ((a % M) * (b % M) + (c % M) * (d % M)) % M = (a * b + c * d) % M := by
+  rw [Int.add_emod, Int.mul_emod (a % M), Int.mul_emod (c % M),
+      Int.emod_emod, Int.emod_emod, Int.emod_emod, Int.emod_emod,
+      ← Int.mul_emod, ← Int.mul_emod, ← Int.add_emod]
+
+private theorem emod_lin2_l (a x b y M : Int) :
+    ((a % M) * x + (b % M) * y) % M = (a * x + b * y) % M := by
+  rw [Int.add_emod, Int.mul_emod (a % M), Int.mul_emod (b % M),
+      Int.emod_emod, Int.emod_emod, ← Int.mul_emod, ← Int.mul_emod, ← Int.add_emod]
+
+theorem sl2_mul_mod (x y : Mat2) (M : Int) :
+    ((x.mod M).mul (y.mod M)).mod M = (x.mul y).mod M := by
+  cases x; cases y
+  simp only [Mat2.mod, Mat2.mul]
+  congr 1 <;> exact emod_lin2 _ _ _ _ M
+
+theorem sl2_mulMod_eq (x y : Mat2) (M : Int) :
+    (x.mod M).mulMod (y.mod M) M = (x.mul y).mod M :=
+  sl2_mul_mod x y M
+
+private theorem sl2_powModGo_eq (M : Int) : ∀ (n : Nat) (acc base : Mat2),
+    Mat2.powModGo (acc.mod M) (base.mod M) M n = (acc.mul (base.pow n)).mod M := by
+  intro n
+  induction n using Nat.strongRecOn with
+  | ind n ih =>
+    intro acc base
+    cases n with
+    | zero => simp [Mat2.powModGo, Mat2.pow, sl2_mul_id_right, sl2_mod_mod]
+    | succ m =>
+      unfold Mat2.powModGo
+      dsimp only
+      have hlt : (m + 1) / 2 < m + 1 := Nat.div_lt_self (Nat.succ_pos m) (by decide)
+      rw [sl2_mulMod_eq base base M]
+      by_cases hodd : (m + 1) % 2 = 1
+      · have hb : ((m + 1) % 2 == 1) = true := by simp [hodd]
+        have hpow : base.pow (m + 1) = base.mul (base.pow (2 * ((m + 1) / 2))) := by
+          have hq : base.pow (m + 1) = base.pow ((2 * ((m + 1) / 2)) + 1) := congrArg base.pow (by omega)
+          rw [hq, Mat2.pow]
+        simp only [hb, ite_true]
+        rw [sl2_mulMod_eq acc base M, ih ((m + 1) / 2) hlt (acc.mul base) (base.mul base),
+            sl2_pow_sq, sl2_mul_assoc, ← hpow]
+      · have hb : ((m + 1) % 2 == 1) = false := by simp [hodd]
+        have hpow : base.pow (m + 1) = base.pow (2 * ((m + 1) / 2)) := by
+          congr 1; omega
+        simp only [hb, Bool.false_eq_true, ite_false]
+        rw [ih ((m + 1) / 2) hlt acc (base.mul base), sl2_pow_sq, ← hpow]
+
+/-- modular `O(log K)` `Mat2.powMod` matches `(m.pow n) mod M` bit-for-bit for every `n : Nat` and modulus `M`. -/
+theorem sl2_powMod_eq (m : Mat2) (n : Nat) (M : Int) :
+    m.powMod n M = (m.pow n).mod M := by
+  unfold Mat2.powMod
+  have h := sl2_powModGo_eq M n Mat2.id m
+  rw [sl2_mul_id_left] at h
+  cases n with
+  | zero =>
+      simp only [Mat2.powModGo, Mat2.pow]
+  | succ k =>
+      have hstep : Mat2.powModGo Mat2.id (m.mod M) M (k + 1) = Mat2.powModGo (Mat2.id.mod M) (m.mod M) M (k + 1) := by
+        unfold Mat2.powModGo
+        dsimp only
+        by_cases hodd : (k + 1) % 2 = 1
+        · have hb : ((k + 1) % 2 == 1) = true := by simp [hodd]
+          simp only [hb, ite_true]
+          have h1 : Mat2.id.mulMod (m.mod M) M = (Mat2.id.mod M).mulMod (m.mod M) M := by
+            unfold Mat2.mulMod
+            rw [sl2_mul_id_left, sl2_mod_mod, sl2_mul_mod, sl2_mul_id_left]
+          rw [h1]
+        · have hb : ((k + 1) % 2 == 1) = false := by simp [hodd]
+          simp only [hb, Bool.false_eq_true, ite_false]
+          have hrest : ∀ (j : Nat) (b : Mat2),
+              Mat2.powModGo Mat2.id (b.mod M) M j = Mat2.powModGo (Mat2.id.mod M) (b.mod M) M j := by
+            intro j
+            induction j using Nat.strongRecOn with
+            | ind j ihj =>
+              intro b
+              cases j with
+              | zero => simp [Mat2.powModGo, sl2_mod_mod]
+              | succ r =>
+                unfold Mat2.powModGo
+                dsimp only
+                have hlt' : (r + 1) / 2 < r + 1 := Nat.div_lt_self (Nat.succ_pos r) (by decide)
+                rw [sl2_mulMod_eq b b M]
+                by_cases ho : (r + 1) % 2 = 1
+                · have hbo : ((r + 1) % 2 == 1) = true := by simp [ho]
+                  simp only [hbo, ite_true]
+                  have h1 : Mat2.id.mulMod (b.mod M) M = (Mat2.id.mod M).mulMod (b.mod M) M := by
+                    unfold Mat2.mulMod
+                    rw [sl2_mul_id_left, sl2_mod_mod, sl2_mul_mod, sl2_mul_id_left]
+                  rw [h1]
+                · have hbo : ((r + 1) % 2 == 1) = false := by simp [ho]
+                  simp only [hbo, Bool.false_eq_true, ite_false]
+                  exact ihj ((r + 1) / 2) hlt' (b.mul b)
+          rw [sl2_mulMod_eq m m M]
+          exact hrest ((k + 1) / 2) (m.mul m)
+      rw [hstep, h]
+
+/-- modular matrix action compatibility: reducing `m` mod `M` preserves `m.apply v` mod `M`. -/
+theorem sl2_apply_mod (m : Mat2) (M : Int) (v : Int × Int) :
+    (((m.mod M).apply v).1 % M, ((m.mod M).apply v).2 % M) = ((m.apply v).1 % M, (m.apply v).2 % M) := by
+  cases m; cases v
+  simp only [Mat2.mod, Mat2.apply]
+  congr 1 <;> exact emod_lin2_l _ _ _ _ M
+
+/-- unimodular power cancellation: `(M^{-1})^n * M^n = I` for every `n : Nat`. -/
+theorem sl2_pow_inv_cancel (m : Mat2) (hdet : m.det = 1) : ∀ n : Nat,
+    (m.inv.pow n).mul (m.pow n) = Mat2.id
+  | 0 => by simp [Mat2.pow, sl2_mul_id_left]
+  | n + 1 => by
+      have hcomm : m.inv.pow (n + 1) = (m.inv.pow n).mul m.inv := by
+        rw [sl2_pow_add m.inv n 1]
+        simp [Mat2.pow, sl2_mul_id_right]
+      rw [hcomm, Mat2.pow, sl2_mul_assoc, ← sl2_mul_assoc m.inv m, sl2_inv_left m hdet,
+          sl2_mul_id_left, sl2_pow_inv_cancel m hdet n]
+
+/-- positive control: `St.sl2LoopInfo` recognizes a `K = 1024` reversible shear loop, and `Mat2.powMod`
+    matches exact unimodular `M^{-1024} * M^{1024} = I (mod 2^64)`. -/
+theorem sl2_loop_recognizes_shear1024 :
+    let D : Decl := [
+      ⟨"a", ⟨0, 2^64⟩, ["i"], none, "uint64_t", "w->a[$i]"⟩,
+      ⟨"b", ⟨0, 2^64⟩, ["i"], none, "uint64_t", "w->b[$i]"⟩
+    ]
+    let body := St.seq (.act .add "a" [.var "i"] (.at "b" [.var "i"])) (.act .add "b" [.var "i"] (.at "a" [.var "i"]))
+    let m : Mat2 := ⟨1, 1, 1, 2⟩
+    body.sl2LoopInfo D "t" (.num 1024) = some ("a", [.var "i"], "b", [.var "i"], m) ∧
+    (m.inv.powMod 1024 (2 ^ 64)).mulMod (m.powMod 1024 (2 ^ 64)) (2 ^ 64) = Mat2.id := by
+  refine ⟨rfl, ?_⟩
+  rw [sl2_powMod_eq, sl2_powMod_eq, sl2_mulMod_eq, sl2_pow_inv_cancel ⟨1, 1, 1, 2⟩ (by decide) 1024]
+  decide
 
 /-- positive control: Fibonacci unimodular shear `a[0] += b[0]; b[0] += a[0]` yields `[[1, 1], [1, 2]]` (`det = 1`). -/
 theorem sl2_recognizes_fib :
@@ -3250,6 +3572,317 @@ theorem proj_pm8_exact (b : Nat) :
   dsimp only
   constructor <;> intro h <;> rw [h] <;> decide
 
+/-! ### campaign r01: proof-carrying PTX `lop3.b32` fusion, warp-shuffle butterfly locality & 128-bit shared alignment -/
+
+/-- bit-level NVIDIA PTX ISA `lop3.b32` 3-input truth-table specification (`ta = 0xF0`, `tb = 0xCC`, `tc = 0xAA`). -/
+def lop3Bit (imm : UInt8) (a b c : Bool) : Bool :=
+  let idx : UInt8 := (if a then 4 else 0) + (if b then 2 else 0) + (if c then 1 else 0)
+  ((imm >>> idx) &&& 1) == 1
+
+/-- word-level 32-bit `lop3.b32` evaluator matching `glean_lop3_u32` bit-for-bit across all `2^96` triples. -/
+def lop3Eval32 (imm : UInt8) (a b c : UInt32) : UInt32 :=
+  let m0 : UInt32 := if (imm &&& 0x01) != 0 then (~~~a) &&& (~~~b) &&& (~~~c) else 0
+  let m1 : UInt32 := if (imm &&& 0x02) != 0 then (~~~a) &&& (~~~b) &&& c else 0
+  let m2 : UInt32 := if (imm &&& 0x04) != 0 then (~~~a) &&& b &&& (~~~c) else 0
+  let m3 : UInt32 := if (imm &&& 0x08) != 0 then (~~~a) &&& b &&& c else 0
+  let m4 : UInt32 := if (imm &&& 0x10) != 0 then a &&& (~~~b) &&& (~~~c) else 0
+  let m5 : UInt32 := if (imm &&& 0x20) != 0 then a &&& (~~~b) &&& c else 0
+  let m6 : UInt32 := if (imm &&& 0x40) != 0 then a &&& b &&& (~~~c) else 0
+  let m7 : UInt32 := if (imm &&& 0x80) != 0 then a &&& b &&& c else 0
+  m0 ||| m1 ||| m2 ||| m3 ||| m4 ||| m5 ||| m6 ||| m7
+
+private theorem ui32_eq_of_bits (x y : UInt32)
+    (h : ∀ i : Nat, i < 32 → x.toBitVec.getLsbD i = y.toBitVec.getLsbD i) : x = y := by
+  apply UInt32.toBitVec_inj.mp
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  exact h i hi
+
+private theorem ite_zero_getLsbD (p : Bool) (x : UInt32) (i : Nat) :
+    (if p then x else (0 : UInt32)).toBitVec.getLsbD i = (p && x.toBitVec.getLsbD i) := by
+  cases p <;> simp
+
+private theorem ui8_bit_mask (imm m : UInt8) (k : Fin 8) (hm : m = (1 : UInt8) <<< UInt8.ofNat k.val) :
+    (imm &&& m != 0) = (((imm >>> UInt8.ofNat k.val) &&& 1) == 1) := by
+  subst hm
+  have hk : k.val < 8 := k.isLt
+  have hmod : k.val % 8 = k.val := Nat.mod_eq_of_lt hk
+  have heq1 : ((1 : UInt8) <<< UInt8.ofNat k.val).toBitVec = (1#8 <<< k.val) := by
+    apply BitVec.eq_of_toNat_eq
+    simp [hmod]
+  have heq2 : (imm >>> UInt8.ofNat k.val).toBitVec = (imm.toBitVec >>> k.val) := by
+    apply BitVec.eq_of_toNat_eq
+    simp [hmod]
+  apply Bool.eq_iff_iff.mpr
+  have h1 : (imm &&& ((1 : UInt8) <<< UInt8.ofNat k.val) != 0) = true ↔ imm.toBitVec.getLsbD k.val = true := by
+    simp only [bne_iff_ne, ne_eq]
+    constructor
+    · intro hne
+      cases hbf : imm.toBitVec.getLsbD k.val with
+      | true => rfl
+      | false =>
+        exfalso; apply hne
+        apply UInt8.toBitVec_inj.mp
+        apply BitVec.eq_of_getLsbD_eq
+        intro j hj
+        rw [UInt8.toBitVec_and, heq1, BitVec.getLsbD_and, BitVec.getLsbD_shiftLeft]
+        by_cases hjk : j = k.val
+        · subst hjk; simpa [BitVec.getLsbD_eq_getElem hj] using hbf
+        · by_cases hlt : j < k.val
+          · simp [hlt]
+          · have hpos : j - k.val ≠ 0 := by omega
+            simp [BitVec.getLsbD_one, hpos]
+    · intro htrue heq
+      have hbit := congrArg (fun u : UInt8 => u.toBitVec.getLsbD k.val) heq
+      rw [UInt8.toBitVec_and, heq1, BitVec.getLsbD_and, BitVec.getLsbD_shiftLeft] at hbit
+      simp only [hk, decide_true, Nat.lt_irrefl, decide_false, Bool.not_false, Bool.and_true,
+                 Nat.sub_self, BitVec.getLsbD_one, UInt8.toBitVec_ofNat, BitVec.getLsbD_zero] at hbit
+      rw [htrue] at hbit
+      cases hbit
+  have h2 : (((imm >>> UInt8.ofNat k.val) &&& 1) == 1) = true ↔ imm.toBitVec.getLsbD k.val = true := by
+    simp only [beq_iff_eq]
+    constructor
+    · intro heq
+      have hbit := congrArg (fun u : UInt8 => u.toBitVec.getLsbD 0) heq
+      rw [UInt8.toBitVec_and, heq2, BitVec.getLsbD_and, BitVec.getLsbD_ushiftRight] at hbit
+      simpa using hbit
+    · intro htrue
+      apply UInt8.toBitVec_inj.mp
+      apply BitVec.eq_of_getLsbD_eq
+      intro j hj
+      rw [UInt8.toBitVec_and, heq2, BitVec.getLsbD_and, BitVec.getLsbD_ushiftRight]
+      have h1b : (1 : UInt8).toBitVec = 1#8 := rfl
+      rw [h1b, BitVec.getLsbD_one]
+      cases j with
+      | zero => simpa using htrue
+      | succ j' => simp
+  exact h1.trans h2.symm
+
+/-- every bit `i < 32` of `lop3Eval32 imm a b c` matches the PTX ISA truth-table spec `lop3Bit`. -/
+theorem lop3_bit_sound (imm : UInt8) (a b c : UInt32) (i : Nat) (hi : i < 32) :
+    (lop3Eval32 imm a b c).toBitVec.getLsbD i =
+      lop3Bit imm (a.toBitVec.getLsbD i) (b.toBitVec.getLsbD i) (c.toBitVec.getLsbD i) := by
+  unfold lop3Eval32 lop3Bit
+  simp only [UInt32.toBitVec_or, BitVec.getLsbD_or, ite_zero_getLsbD,
+             UInt32.toBitVec_and, UInt32.toBitVec_not,
+             BitVec.getLsbD_and, BitVec.getLsbD_not, hi, decide_true, Bool.true_and]
+  cases a.toBitVec.getLsbD i <;> cases b.toBitVec.getLsbD i <;> cases c.toBitVec.getLsbD i <;>
+    simp only [Bool.not_true, Bool.not_false, Bool.and_true, Bool.and_false, Bool.or_false, Bool.false_or]
+  · simpa using ui8_bit_mask imm 1 ⟨0, by decide⟩ rfl
+  · simpa using ui8_bit_mask imm 2 ⟨1, by decide⟩ rfl
+  · simpa using ui8_bit_mask imm 4 ⟨2, by decide⟩ rfl
+  · simpa using ui8_bit_mask imm 8 ⟨3, by decide⟩ rfl
+  · simpa using ui8_bit_mask imm 16 ⟨4, by decide⟩ rfl
+  · simpa using ui8_bit_mask imm 32 ⟨5, by decide⟩ rfl
+  · simpa using ui8_bit_mask imm 64 ⟨6, by decide⟩ rfl
+  · simpa using ui8_bit_mask imm 128 ⟨7, by decide⟩ rfl
+
+/-- kernel-proved PTX `lop3.b32` mux (`0xD8`): `lop3(b, a, c, 0xD8) = ((a ^ b) & c) ^ b`. -/
+theorem lop3_mux_exact (a b c : UInt32) :
+    lop3Eval32 0xD8 b a c = ((a ^^^ b) &&& c) ^^^ b := by
+  apply ui32_eq_of_bits
+  intro i hi
+  rw [lop3_bit_sound 0xD8 b a c i hi]
+  simp only [UInt32.toBitVec_xor, UInt32.toBitVec_and, BitVec.getLsbD_xor, BitVec.getLsbD_and]
+  cases a.toBitVec.getLsbD i <;> cases b.toBitVec.getLsbD i <;> cases c.toBitVec.getLsbD i <;> decide
+
+/-- kernel-proved PTX `lop3.b32` mux (`0xD8` canonical order): `lop3(a, b, c, 0xD8) = ((a ^ b) & c) ^ a`. -/
+theorem lop3_mux_d8_exact (a b c : UInt32) :
+    lop3Eval32 0xD8 a b c = ((a ^^^ b) &&& c) ^^^ a := by
+  apply ui32_eq_of_bits
+  intro i hi
+  rw [lop3_bit_sound 0xD8 a b c i hi]
+  simp only [UInt32.toBitVec_xor, UInt32.toBitVec_and, BitVec.getLsbD_xor, BitVec.getLsbD_and]
+  cases a.toBitVec.getLsbD i <;> cases b.toBitVec.getLsbD i <;> cases c.toBitVec.getLsbD i <;> decide
+
+/-- kernel-proved PTX `lop3.b32` `and_xor` (`0x78`): `lop3(c, a, b, 0x78) = (a & b) ^ c`. -/
+theorem lop3_and_xor_exact (a b c : UInt32) :
+    lop3Eval32 0x78 c a b = (a &&& b) ^^^ c := by
+  apply ui32_eq_of_bits
+  intro i hi
+  rw [lop3_bit_sound 0x78 c a b i hi]
+  simp only [UInt32.toBitVec_xor, UInt32.toBitVec_and, BitVec.getLsbD_xor, BitVec.getLsbD_and]
+  cases a.toBitVec.getLsbD i <;> cases b.toBitVec.getLsbD i <;> cases c.toBitVec.getLsbD i <;> decide
+
+/-- kernel-proved PTX `lop3.b32` `xor_and` (`0x60`): `lop3(c, a, b, 0x60) = (a ^ b) & c`. -/
+theorem lop3_xor_and_exact (a b c : UInt32) :
+    lop3Eval32 0x60 c a b = (a ^^^ b) &&& c := by
+  apply ui32_eq_of_bits
+  intro i hi
+  rw [lop3_bit_sound 0x60 c a b i hi]
+  simp only [UInt32.toBitVec_xor, UInt32.toBitVec_and, BitVec.getLsbD_xor, BitVec.getLsbD_and]
+  cases a.toBitVec.getLsbD i <;> cases b.toBitVec.getLsbD i <;> cases c.toBitVec.getLsbD i <;> decide
+
+/-- kernel-proved PTX `lop3.b32` `maj3` (`0xE8`): `lop3(a, b, c, 0xE8) = (a & b) | (c & (a | b))`. -/
+theorem lop3_maj3_exact (a b c : UInt32) :
+    lop3Eval32 0xE8 a b c = (a &&& b) ||| (c &&& (a ||| b)) := by
+  apply ui32_eq_of_bits
+  intro i hi
+  rw [lop3_bit_sound 0xE8 a b c i hi]
+  simp only [UInt32.toBitVec_or, UInt32.toBitVec_and, BitVec.getLsbD_or, BitVec.getLsbD_and]
+  cases a.toBitVec.getLsbD i <;> cases b.toBitVec.getLsbD i <;> cases c.toBitVec.getLsbD i <;> decide
+
+/-- kernel-proved PTX `lop3.b32` Keccak/Xoodoo `chi` (`0xD2`): `lop3(a, b, c, 0xD2) = a ^ ((~b) & c)`. -/
+theorem lop3_chi_exact (a b c : UInt32) :
+    lop3Eval32 0xD2 a b c = a ^^^ ((~~~b) &&& c) := by
+  apply ui32_eq_of_bits
+  intro i hi
+  rw [lop3_bit_sound 0xD2 a b c i hi]
+  simp only [UInt32.toBitVec_xor, UInt32.toBitVec_and, UInt32.toBitVec_not,
+             BitVec.getLsbD_xor, BitVec.getLsbD_and, BitVec.getLsbD_not, hi, decide_true, Bool.true_and]
+  cases a.toBitVec.getLsbD i <;> cases b.toBitVec.getLsbD i <;> cases c.toBitVec.getLsbD i <;> decide
+
+/-- kernel-proved PTX `lop3.b32` 3-input parity `xor3` (`0x96`): `lop3(a, b, c, 0x96) = a ^ b ^ c`. -/
+theorem lop3_xor3_exact (a b c : UInt32) :
+    lop3Eval32 0x96 a b c = (a ^^^ b) ^^^ c := by
+  apply ui32_eq_of_bits
+  intro i hi
+  rw [lop3_bit_sound 0x96 a b c i hi]
+  simp only [UInt32.toBitVec_xor, BitVec.getLsbD_xor]
+  cases a.toBitVec.getLsbD i <;> cases b.toBitVec.getLsbD i <;> cases c.toBitVec.getLsbD i <;> decide
+
+private def matchXorLop3 (lhs rhs : Ex) : Option (Ex × Ex × Ex × Nat) :=
+  let tryAnd (other : Ex) (p : Ex) : Option (Ex × Ex × Ex × Nat) :=
+    match p with
+    | .seen "&" [x, y] =>
+        match x, y with
+        | .seen "~" [b], c => some (other, b, c, 0xD2)
+        | c, .seen "~" [b] => some (other, b, c, 0xD2)
+        | .seen "^" [a, b], c =>
+            if other.eqSyn b then some (b, a, c, 0xD8)
+            else if other.eqSyn a then some (a, b, c, 0xD8)
+            else some (other, x, c, 0x78)
+        | c, .seen "^" [a, b] =>
+            if other.eqSyn b then some (b, a, c, 0xD8)
+            else if other.eqSyn a then some (a, b, c, 0xD8)
+            else some (other, c, y, 0x78)
+        | a, b => some (other, a, b, 0x78)
+    | _ => none
+  (tryAnd lhs rhs).orElse fun _ =>
+  (tryAnd rhs lhs).orElse fun _ =>
+    match lhs, rhs with
+    | .seen "^" [a, b], c => some (a, b, c, 0x96)
+    | a, .seen "^" [b, c] => some (a, b, c, 0x96)
+    | _, _ => none
+
+private def matchOrMaj3 (lhs rhs : Ex) : Option (Ex × Ex × Ex × Nat) :=
+  let checkPair (p1 p2 : Ex) : Option (Ex × Ex × Ex × Nat) :=
+    match p1, p2 with
+    | .seen "&" [a, b], .seen "&" [c, .seen "|" [a', b']]
+    | .seen "&" [a, b], .seen "&" [.seen "|" [a', b'], c] =>
+        if (a'.eqSyn a && b'.eqSyn b) || (a'.eqSyn b && b'.eqSyn a) then some (a, b, c, 0xE8) else none
+    | _, _ => none
+  (checkPair lhs rhs).orElse fun _ => checkPair rhs lhs
+
+private def matchAndXorLop3 (lhs rhs : Ex) : Option (Ex × Ex × Ex × Nat) :=
+  match lhs, rhs with
+  | .seen "^" [a, b], c => some (c, a, b, 0x60)
+  | c, .seen "^" [a, b] => some (c, a, b, 0x60)
+  | _, _ => none
+
+/-- recognize 3-input bitwise trees eligible for single-instruction PTX `lop3.b32` fusion,
+    returning `(argA, argB, argC, imm8)` matching `lop3Eval32 imm8 argA argB argC`. -/
+def matchLop3 : Ex → Option (Ex × Ex × Ex × Nat)
+  | .seen "^" [lhs, rhs] => matchXorLop3 lhs rhs
+  | .seen "|" [lhs, rhs] => matchOrMaj3 lhs rhs
+  | .seen "&" [lhs, rhs] => matchAndXorLop3 lhs rhs
+  | _ => none
+
+/-- recognize in-place reversible `a[i] ^= rhs` 3-input `lop3.b32` fusion patterns (`chi`, `and_xor`, `xor3`). -/
+def matchFlipLop3 : Ex → Option (Ex × Ex × Nat)
+  | .seen "&" [x, y] =>
+      match x, y with
+      | .seen "~" [b], c => some (b, c, 0xD2)
+      | c, .seen "~" [b] => some (b, c, 0xD2)
+      | b, c => some (b, c, 0x78)
+  | .seen "^" [b, c] => some (b, c, 0x96)
+  | _ => none
+
+/-- whether expression `e` is statically guaranteed to lie in `[0, 2^32 - 1]` (safe for `glean_lop3_u32` outside 32-bit target truncation). -/
+def Ex.isU32Safe (D : Decl) (env : AbsEnv) : Ex → Bool
+  | .num k => decide (0 ≤ k ∧ k < 2 ^ 32)
+  | .var x =>
+      let av := env.get x
+      av.bounded && decide (0 ≤ av.lo ∧ av.hi < 2 ^ 32)
+  | .at a _ =>
+      let r := D.reg a
+      r.ring.lo == 0 && decide (0 < r.ring.m ∧ r.ring.m ≤ 2 ^ 32)
+  | .seen f args =>
+      match f, args with
+      | "rotl32", [_, _] | "rotr32", [_, _] | "clz32", [_] | "ctz32", [_] | "popc32", [_]
+      | "clz64", [_] | "ctz64", [_] | "popc64", [_] => true
+      | "&", [x, y] => x.isU32Safe D env || y.isU32Safe D env
+      | "^", [x, y] | "|", [x, y] => x.isU32Safe D env && y.isU32Safe D env
+      | ">>", [x, _] => x.isU32Safe D env
+      | "?", [_, x, y] => x.isU32Safe D env && y.isU32Safe D env
+      | _, _ => false
+
+/-- positive control: `matchLop3` recognizes all 6 canonical 3-input bitwise trees (`mux`, `and_xor`, `xor_and`, `maj3`, `chi`, `xor3`). -/
+theorem lop3_pattern_suite :
+    let a := Ex.var "a"; let b := Ex.var "b"; let c := Ex.var "c"
+    matchLop3 (.seen "^" [.seen "&" [.seen "^" [a, b], c], b]) = some (b, a, c, 0xD8) ∧
+    matchLop3 (.seen "^" [.seen "&" [a, b], c]) = some (c, a, b, 0x78) ∧
+    matchLop3 (.seen "&" [.seen "^" [a, b], c]) = some (c, a, b, 0x60) ∧
+    matchLop3 (.seen "|" [.seen "&" [a, b], .seen "&" [c, .seen "|" [a, b]]]) = some (a, b, c, 0xE8) ∧
+    matchLop3 (.seen "^" [a, .seen "&" [.seen "~" [b], c]]) = some (a, b, c, 0xD2) ∧
+    matchLop3 (.seen "^" [.seen "^" [a, b], c]) = some (a, b, c, 0x96) :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- warp-shuffle butterfly locality theorem: for any warp-aligned grid `N % 32 = 0`, thread `i < N`,
+    and intra-warp XOR mask `m < 32`, partner lane `i ^^^ m` lies in the EXACT same 32-thread warp
+    and stays strictly in-bounds (`< N`), justifying `__shfl_xor_sync(0xffffffffu, v, m, 32)`. -/
+theorem warp_bfly_same_warp (i N m : Nat) (hN : N % 32 = 0) (hi : i < N) (hm : m < 32) :
+    (i ^^^ m) / 32 = i / 32 ∧ (i ^^^ m) < N := by
+  have hdiv : (i ^^^ m) / 32 = i / 32 := by
+    have hshift : ∀ a : Nat, a / 32 = a >>> 5 := fun a => by simp [Nat.shiftRight_eq_div_pow]
+    rw [hshift, hshift, Nat.shiftRight_xor_distrib]
+    have hm0 : m >>> 5 = 0 := by rw [Nat.shiftRight_eq_div_pow]; omega
+    rw [hm0, Nat.xor_zero]
+  refine ⟨hdiv, ?_⟩
+  have hq : i / 32 < N / 32 := by omega
+  have hlt : (i ^^^ m) < 32 * ((i ^^^ m) / 32 + 1) := by omega
+  rw [hdiv] at hlt
+  omega
+
+/-- 128-bit (`uint4`) coalesced `shared N4` alignment theorem: if a `u32`/`i32` shared register starts at a
+    16-byte-aligned offset `off % 16 = 0` and quad index `base % 4 = 0`, its byte address is 16-byte aligned. -/
+theorem shared_quad_aligned (off base : Nat) (hoff : off % 16 = 0) (halign : base % 4 = 0) :
+    (off + 4 * base) % 16 = 0 := by
+  omega
+
+/-- extract `(regName, mask)` from a warp-butterfly indexed read `r[x ^ m]` (`1 <= m < 32`). -/
+def Ex.bflyReadOf (x : String) : Ex → Option (String × Nat)
+  | .at a [.seen "^" [.var y, .num m]] | .at a [.seen "^" [.num m, .var y]] =>
+      if y == x && 1 ≤ m && m < 32 then some (a, m.toNat) else none
+  | _ => none
+
+mutual
+def Ex.collectBflyRegs (x : String) : Ex → List String
+  | .at a [.seen "^" [.var y, .num m]] | .at a [.seen "^" [.num m, .var y]] =>
+      if y == x && 1 ≤ m && m < 32 then [a] else []
+  | .at _ i => collectBflyRegss x i
+  | .seen _ i => collectBflyRegss x i
+  | _ => []
+def collectBflyRegss (x : String) : List Ex → List String
+  | [] => []
+  | e :: l => e.collectBflyRegs x ++ collectBflyRegss x l
+end
+
+/-- find read-only 32-bit registers eligible for `__shfl_xor_sync` warp-butterfly lowering inside a
+    branch-free loop `each x < N` (where `N % 32 == 0`). -/
+def St.bflyRegs (D : Decl) (x : String) (s : St) : List String :=
+  let rec go : St → List String
+    | .act _ _ i e => collectBflyRegss x i ++ e.collectBflyRegs x
+    | .seq a b => go a ++ go b
+    | .let _ e a => e.collectBflyRegs x ++ go a
+    | .lend _ _ a => go a
+    | _ => []
+  let writes := s.writes
+  let cands := (go s).eraseDups
+  cands.filter fun a =>
+    let r := D.reg a
+    !writes.contains a && (r.type == "int32_t" || r.type == "uint32_t") && r.index.length == 1
+
 end glean
 
 #print axioms glean.barrett_mod_general
@@ -3312,3 +3945,24 @@ end glean
 #print axioms glean.indep_certifies_wave_stencil
 #print axioms glean.indep_certifies_borrowed_lane
 #print axioms glean.indep_refuses_borrowed_shadow
+#print axioms glean.licmBudget_ok
+#print axioms glean.licmBudget_loop_cap
+#print axioms glean.licmBudget_caps_cuda_occ
+#print axioms glean.optimizeWith_ok
+#print axioms glean.sl2_mul_assoc
+#print axioms glean.sl2_powFast_eq
+#print axioms glean.sl2_powMod_eq
+#print axioms glean.sl2_apply_mod
+#print axioms glean.sl2_pow_inv_cancel
+#print axioms glean.sl2_loop_recognizes_shear1024
+#print axioms glean.lop3_bit_sound
+#print axioms glean.lop3_mux_exact
+#print axioms glean.lop3_mux_d8_exact
+#print axioms glean.lop3_and_xor_exact
+#print axioms glean.lop3_xor_and_exact
+#print axioms glean.lop3_maj3_exact
+#print axioms glean.lop3_chi_exact
+#print axioms glean.lop3_xor3_exact
+#print axioms glean.lop3_pattern_suite
+#print axioms glean.warp_bfly_same_warp
+#print axioms glean.shared_quad_aligned

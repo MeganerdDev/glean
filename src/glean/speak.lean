@@ -108,6 +108,15 @@ with a stroke after it, and so is one that is such a name with strokes after it,
 def cname (x : String) : String :=
   let base := String.ofList (x.toList.reverse.dropWhile (· == '_')).reverse
   if cWords.contains base || base.startsWith "glean_" || base.startsWith "GLEAN_" || (base.startsWith "end" && base.length > 3 && (base.drop 3).all Char.isDigit) then x ++ "_" else x
+private def hexByteU (n : Nat) : String :=
+  let digits := "0123456789ABCDEF".toList
+  let hi := digits.getD ((n / 16) % 16) '0'
+  let lo := digits.getD (n % 16) '0'
+  s!"0x{hi}{lo}u"
+
+private def isBitwiseOp (f : String) : Bool :=
+  f == "&" || f == "|" || f == "^" || f == "~"
+
 mutual
 def Ex.c (p : Place) (n : Said) (scalars : List (String × Nat) := []) (optMode : Bool := false) : Ex → String
   | .num k => if k < 0 then s!"({k})" else if k < 2147483648 then toString k else if k <= 9223372036854775807 then s!"INT64_C({k})" else s!"((int64_t)UINT64_C({k}))"
@@ -125,6 +134,60 @@ def Ex.c (p : Place) (n : Said) (scalars : List (String × Nat) := []) (optMode 
   | .seen f i => saying p f (cs p n scalars optMode i)
 def cs (p : Place) (n : Said) (scalars : List (String × Nat) := []) (optMode : Bool := false) : List Ex → List String
   | [] => [] | e :: l => e.c p n scalars optMode :: cs p n scalars optMode l
+end
+
+mutual
+partial def Ex.cWith (p : Place) (n : Said) (scalars : List (String × Nat)) (optMode : Bool) (env : AbsEnv)
+    (u32Ctx : Bool) (bfly : List (String × String × String)) : Ex → String
+  | .num k => if k < 0 then s!"({k})" else if k < 2147483648 then toString k else if k <= 9223372036854775807 then s!"INT64_C({k})" else s!"((int64_t)UINT64_C({k}))"
+  | .var x => (n.lookup x).getD (cname x)
+  | .at a i =>
+      let bflyHit : Option String :=
+        if !optMode || bfly.isEmpty then none
+        else
+          match i with
+          | [.seen "^" [.var y, .num m]] | [.seen "^" [.num m, .var y]] =>
+              if 1 ≤ m && m < 32 then
+                (bfly.find? fun (ra, rx, _) => ra == a && rx == y).map fun (_, _, laneVar) =>
+                  let r := p.decl.reg a
+                  s!"(({r.type})glean_shfl_xor_i32({laneVar}, {m}))"
+              else none
+          | _ => none
+      match bflyHit with
+      | some s => s
+      | none =>
+          match scalars.lookup a, i with
+          | some _, [.num k] => s!"{a}_{k}"
+          | _, _ => let r := p.decl.reg a; fill (p.read r) r.index (csWith p n scalars optMode env false bfly i)
+  | .seen "%" [lhs, .num m] =>
+      if optMode then
+        match barrettMu m with
+        | some mu => s!"glean_bmod64((int64_t)({lhs.cWith p n scalars true env false bfly}), UINT64_C({m}), UINT64_C({mu}))"
+        | none => saying p "%" [lhs.cWith p n scalars true env false bfly, (Ex.num m).cWith p n scalars true env false bfly]
+      else saying p "%" [lhs.cWith p n scalars false env false bfly, (Ex.num m).cWith p n scalars false env false bfly]
+  | .seen f i =>
+      let e := Ex.seen f i
+      let lopHit : Option String :=
+        if !optMode then none
+        else
+          match matchLop3 e with
+          | some (la, lb, lc, imm) =>
+              if u32Ctx || e.isU32Safe p.decl env then
+                let aS := la.cWith p n scalars true env true bfly
+                let bS := lb.cWith p n scalars true env true bfly
+                let cS := lc.cWith p n scalars true env true bfly
+                let call := s!"glean_lop3_u32((uint32_t)({aS}), (uint32_t)({bS}), (uint32_t)({cS}), {hexByteU imm})"
+                some (if u32Ctx then call else s!"((int64_t)(uint64_t){call})")
+              else none
+          | none => none
+      match lopHit with
+      | some s => s
+      | none =>
+          let childU32 := u32Ctx && isBitwiseOp f
+          saying p f (csWith p n scalars optMode env childU32 bfly i)
+partial def csWith (p : Place) (n : Said) (scalars : List (String × Nat)) (optMode : Bool) (env : AbsEnv)
+    (u32Ctx : Bool) (bfly : List (String × String × String)) : List Ex → List String
+  | [] => [] | e :: l => e.cWith p n scalars optMode env u32Ctx bfly :: csWith p n scalars optMode env u32Ctx bfly l
 end
 
 def bits (r : Reg) : Bool := r.ring.m == (2 ^ r.ring.m.toNat.log2 : Nat)
@@ -308,8 +371,8 @@ private def cseFreshName (used : List String) (cur : Ex) (startIdx : Nat) : Opti
   scan 64 startIdx
 
 /-- bottom-up DAG common-subexpression hoisting for pure `fns` & statement expressions
-    (proved sound by `glean.cse_subst_val`). -/
-private def cseHoist (e : Ex) (used : List String) : List (String × Ex) × Ex :=
+    (proved sound by `glean.cse_subst_val`), capped at `maxTemps` to avoid register spills under `--cuda-occ`. -/
+private def cseHoist (e : Ex) (used : List String) (maxTemps : Nat := 12) : List (String × Ex) × Ex :=
   let rec go (fuel : Nat) (cur : Ex) (idx : Nat) (binds : List (String × Ex)) : List (String × Ex) × Ex :=
     match fuel with
     | 0 => (binds.reverse, cur)
@@ -326,12 +389,13 @@ private def cseHoist (e : Ex) (used : List String) : List (String × Ex) × Ex :
             | none => (binds.reverse, cur)
             | some (name, nextIdx) =>
                 go fuel' (cseReplace sub name cur) nextIdx ((name, sub) :: binds)
-  go 24 e 0 []
+  go maxTemps e 0 []
 
 /-- choose `int32_t` vs `int64_t` for a hoisted CSE binding using kernel-proved `AbsVal.fitsI32`
     guarded by `noWideI32Risk` across all downstream expressions (never overflows `i32 * i32`). -/
 private def cseEmitBinds (p : Place) (names : Said) (scalars : List (String × Nat)) (env : AbsEnv)
-    (binds : List (String × Ex)) (tailExs : List Ex) (pfx sep : String) : String × AbsEnv :=
+    (binds : List (String × Ex)) (tailExs : List Ex) (pfx sep : String)
+    (bfly : List (String × String × String) := []) : String × AbsEnv :=
   let rec go (bs : List (String × Ex)) (curEnv : AbsEnv) (acc : String) : String × AbsEnv :=
     match bs with
     | [] => (acc, curEnv)
@@ -341,9 +405,9 @@ private def cseEmitBinds (p : Place) (names : Said) (scalars : List (String × N
         let remExs := rest.map (·.2) ++ tailExs
         let narrow := av.fitsI32 && remExs.all (fun e => e.noWideI32Risk nm p.decl nextEnv)
         let decl := if narrow then
-          s!"{pfx}const int32_t {nm} = (int32_t)({bare (ex.c p names scalars true)});{sep}"
+          s!"{pfx}const int32_t {nm} = (int32_t)({bare (ex.cWith p names scalars true curEnv false bfly)});{sep}"
         else
-          s!"{pfx}const int64_t {nm} = {bare (ex.c p names scalars true)};{sep}"
+          s!"{pfx}const int64_t {nm} = {bare (ex.cWith p names scalars true curEnv false bfly)};{sep}"
         go rest nextEnv (acc ++ decl)
   go binds env ""
 
@@ -358,8 +422,8 @@ private def isAtomicSt : St → Bool
   | _ => false
 
 /-- collect pure CSE subexpressions shared `>= 2` times across a straight-line run of atomic statements,
-    strictly invariant w.r.t. every register written anywhere in the run (never crosses writes to reads!). -/
-private def cseHoistBlock (stmts : List St) (used : List String) (startIdx : Nat) : List (String × Ex) × List St :=
+    strictly invariant w.r.t. every register written anywhere in the run, capped at `maxTemps` live temps. -/
+private def cseHoistBlock (stmts : List St) (used : List String) (startIdx : Nat) (maxTemps : Nat := 8) : List (String × Ex) × List St :=
   let allWrites := (stmts.map St.writes).flatten
   let rec go (fuel idx : Nat) (cur : List St) (binds : List (String × Ex)) : List (String × Ex) × List St :=
     match fuel with
@@ -389,7 +453,67 @@ private def cseHoistBlock (stmts : List St) (used : List String) (startIdx : Nat
             | some (nm, nextIdx) =>
                 let cur' := cur.map (fun st => st.substEx sub nm)
                 go fuel' nextIdx cur' ((nm, sub) :: binds)
-  go 8 startIdx stmts []
+  go maxTemps startIdx stmts []
+
+/-- find 16-byte-aligned 1D `uint32_t`/`int32_t` shared registers (proved safe by `glean.shared_quad_aligned`)
+    returning `(reg, byteOffset, elemCount)` for coalesced `glean_ldg128_u32x4` vectorization. -/
+private def alignedSharedU32 (p : Place) : List (Reg × Nat × Nat) :=
+  let rec go : List (Reg × List String) → Nat → List (Reg × Nat × Nat)
+    | [], _ => []
+    | (r, szs) :: rest, off =>
+        match szs with
+        | [s] =>
+            match s.toNat? with
+            | some cnt =>
+                let nextOff := off + cnt * r.octets
+                let keep := (r.type == "uint32_t" || r.type == "int32_t") && off % 16 == 0 && cnt % 4 == 0 && cnt ≥ 4
+                (if keep then [(r, off, cnt)] else []) ++ go rest nextOff
+            | none => []
+        | _ =>
+            let cellsOpt := szs.foldl (fun acc s => acc.bind fun a => s.toNat?.map (a * ·)) (some 1)
+            match cellsOpt with
+            | some cnt => go rest (off + cnt * r.octets)
+            | none => []
+  go p.shared 0
+
+/-- recognize a 4-aligned base index expression (`0`, `4 * k`, `k * 4`, `k << 2`, or constant `4 * q`). -/
+private def isAlignedQuadBase : Ex → Bool
+  | .num k => k ≥ 0 && k % 4 == 0
+  | .seen "*" [.num 4, _] | .seen "*" [_, .num 4] | .seen "<<" [_, .num 2] => true
+  | _ => false
+
+/-- detect contiguous 4-word reads `sh_reg[base + 0..3]` of an aligned `u32`/`i32` shared register
+    inside a straight-line atomic block, hoisting ONE `glean_ldg128_u32x4` load (`LDG.E.128`). -/
+private def vecSharedQuad (p : Place) (stmts : List St) (idx : Nat) :
+    Option (String × Reg × Ex × List St) :=
+  let aligned := alignedSharedU32 p
+  if aligned.isEmpty then none
+  else
+    let exs := (stmts.map stAtomicExs).flatten
+    let rec findReads : Ex → List (String × Ex)
+      | .at a [i] => (if aligned.any (·.1.name == a) then [(a, i)] else []) ++ findReads i
+      | .at _ is => (is.map findReads).flatten
+      | .seen _ is => (is.map findReads).flatten
+      | _ => []
+    let reads := (exs.map findReads).flatten
+    let hasRead (a : String) (e : Ex) : Bool :=
+      reads.any fun (ra, ri) => ra == a && ri.eqSyn e
+    let laneEx (base : Ex) (lane : Int) : Ex :=
+      match base with
+      | .num k => .num (k + lane)
+      | _ => if lane == 0 then base else .seen "+" [base, .num lane]
+    let cand := reads.findSome? fun (a, i) =>
+      if !isAlignedQuadBase i then none
+      else if hasRead a (laneEx i 1) && hasRead a (laneEx i 2) && hasRead a (laneEx i 3) then
+        (aligned.find? (·.1.name == a)).map fun (r, _, _) => (r, i)
+      else none
+    cand.map fun (r, base) =>
+      let vnm := s!"_g_v4_{idx}"
+      let st1 := stmts.map (·.substEx (.at r.name [laneEx base 0]) s!"{vnm}_x")
+      let st2 := st1.map (·.substEx (.at r.name [laneEx base 1]) s!"{vnm}_y")
+      let st3 := st2.map (·.substEx (.at r.name [laneEx base 2]) s!"{vnm}_z")
+      let st4 := st3.map (·.substEx (.at r.name [laneEx base 3]) s!"{vnm}_w")
+      (vnm, r, base, st4)
 
 /-- split flat statements into maximal straight-line runs of atomic statements vs non-atomic statements. -/
 private def splitAtomicRuns : List St → List (Bool × List St)
@@ -402,57 +526,130 @@ private def splitAtomicRuns : List St → List (Bool × List St)
       else (false, [s]) :: splitAtomicRuns rest
 
 mutual
-def St.cAtom (p : Place) (names : Said) (d : String) (scalars : List (String × Nat)) (optMode : Bool) (env : AbsEnv) : St → String
+def St.cAtom (p : Place) (names : Said) (d : String) (scalars : List (String × Nat)) (optMode : Bool) (env : AbsEnv)
+    (cudaOcc : Bool := false) (bfly : List (String × String × String) := []) : St → String
   | .act o a i e =>
       let r := p.decl.reg a
       let at_ := placeAt p names scalars optMode a i
+      let isW32 := whole r && (r.type == "uint32_t" || r.type == "int32_t")
       if !optMode then
         s!"{d}{r.change o at_ (e.c p names scalars false) false}\n"
       else
         let used := names.map (·.1) ++ names.map (·.2) ++ e.names ++ namess i ++ [a]
-        let (binds, finalEx) := cseHoist e used
+        let cseCap := if cudaOcc then (4 - min 4 (env.length / 3)) else 12
+        let (binds, finalEx) := cseHoist e used cseCap
+        let emitAct (ex : Ex) (curEnv : AbsEnv) (pad : String) : String :=
+          match o, isW32, (matchLop3 ex).isNone, matchFlipLop3 ex with
+          | .flip, true, true, some (lb, lc, imm) =>
+              let bS := lb.cWith p names scalars true curEnv true bfly
+              let cS := lc.cWith p names scalars true curEnv true bfly
+              s!"{pad}{at_} = ({r.type})glean_lop3_u32((uint32_t){at_}, (uint32_t)({bS}), (uint32_t)({cS}), {hexByteU imm});\n"
+          | _, _, _, _ =>
+              let rhsU32 := isW32 && match ex with | .seen f _ => isBitwiseOp f | _ => false
+              s!"{pad}{r.change o at_ (ex.cWith p names scalars true curEnv rhsU32 bfly) true}\n"
         if binds.isEmpty then
-          s!"{d}{r.change o at_ (e.c p names scalars true) true}\n"
+          emitAct finalEx env d
         else
-          let (decls, _) := cseEmitBinds p names scalars env binds [finalEx] s!"{d}    " "\n"
-          s!"{d}\{\n{decls}{d}    {r.change o at_ (finalEx.c p names scalars true) true}\n{d}}\n"
+          let (decls, env') := cseEmitBinds p names scalars env binds [finalEx] s!"{d}    " "\n" bfly
+          s!"{d}\{\n{decls}{emitAct finalEx env' (d ++ "    ")}{d}}\n"
   | .swap a i b j =>
       let r := p.decl.reg a
       s!"{d}GLEAN_SWAP({r.type}, {placeAt p names scalars optMode a i}, {placeAt p names scalars optMode b j});\n"
   | .trade a i m b j o =>
       let r := p.decl.reg a; let q := p.decl.reg b
       let line := tradeC r q (placeAt p names scalars optMode a i) (placeAt p names scalars optMode b j)
-        (m.c p names scalars optMode) (o.c p names scalars optMode) m o optMode
+        (m.cWith p names scalars optMode env false bfly) (o.cWith p names scalars optMode env false bfly) m o optMode
       s!"{d}{line}\n"
   | _ => ""
 end
 
-partial def St.c (p : Place) (names : Said) (d : String) (k : Nat) (scalars : List (String × Nat) := []) (optMode : Bool := false) (env : AbsEnv := []) : St → String
+/-- emit `O(1)` (constant `K`) or `O(log K)` (symbolic `K`) closed-form `Mat2.powMod` lowering for
+    a kernel-recognized `SL(2, Z)` unimodular shear loop (`glean.sl2_powFast_eq`, `glean.sl2_powMod_eq`). -/
+private def emitSl2LoopC (p : Place) (names : Said) (d : String) (scalars : List (String × Nat))
+    (env : AbsEnv) (bfly : List (String × String × String))
+    (a : String) (i : List Ex) (b : String) (j : List Ex) (m : Mat2) (bound : Ex) : String :=
+  let ra := p.decl.reg a
+  let u := if ra.type == "int64_t" || ra.type == "uint64_t" then "uint64_t" else "uint32_t"
+  let lit := if u == "uint64_t" then "UINT64_C" else "UINT32_C"
+  let aAt := placeAt p names scalars true a i
+  let bAt := placeAt p names scalars true b j
+  match bound with
+  | .num k =>
+      if k ≤ 0 then ""
+      else
+        let mk := m.powMod k.toNat ra.ring.m
+        s!"{d}\{\n" ++
+        s!"{d}    const {u} va_ = ({u}){aAt}, vb_ = ({u}){bAt};\n" ++
+        s!"{d}    {aAt} = ({ra.type})({lit}({mk.a}) * va_ + {lit}({mk.b}) * vb_);\n" ++
+        s!"{d}    {bAt} = ({ra.type})({lit}({mk.c}) * va_ + {lit}({mk.d}) * vb_);\n" ++
+        s!"{d}}\n"
+  | _ =>
+      let m0 := m.mod ra.ring.m
+      let bC := bound.cWith p names scalars true env false bfly
+      s!"{d}\{\n" ++
+      s!"{d}    const int64_t g_k_ = (int64_t)({bC});\n" ++
+      s!"{d}    uint64_t g_n_ = (g_k_ > 0) ? (uint64_t)g_k_ : 0u;\n" ++
+      s!"{d}    {u} r00 = 1u, r01 = 0u, r10 = 0u, r11 = 1u;\n" ++
+      s!"{d}    {u} m00 = {lit}({m0.a}), m01 = {lit}({m0.b}), m10 = {lit}({m0.c}), m11 = {lit}({m0.d});\n" ++
+      s!"{d}    while (g_n_ > 0u) \{\n" ++
+      s!"{d}        if (g_n_ & 1u) \{\n" ++
+      s!"{d}            const {u} t00 = ({u})(r00 * m00 + r01 * m10), t01 = ({u})(r00 * m01 + r01 * m11);\n" ++
+      s!"{d}            const {u} t10 = ({u})(r10 * m00 + r11 * m10), t11 = ({u})(r10 * m01 + r11 * m11);\n" ++
+      s!"{d}            r00 = t00; r01 = t01; r10 = t10; r11 = t11;\n" ++
+      s!"{d}        }\n" ++
+      s!"{d}        const {u} n00 = ({u})(m00 * m00 + m01 * m10), n01 = ({u})(m00 * m01 + m01 * m11);\n" ++
+      s!"{d}        const {u} n10 = ({u})(m10 * m00 + m11 * m10), n11 = ({u})(m10 * m01 + m11 * m11);\n" ++
+      s!"{d}        m00 = n00; m01 = n01; m10 = n10; m11 = n11;\n" ++
+      s!"{d}        g_n_ >>= 1;\n" ++
+      s!"{d}    }\n" ++
+      s!"{d}    const {u} va_ = ({u}){aAt}, vb_ = ({u}){bAt};\n" ++
+      s!"{d}    {aAt} = ({ra.type})(r00 * va_ + r01 * vb_);\n" ++
+      s!"{d}    {bAt} = ({ra.type})(r10 * va_ + r11 * vb_);\n" ++
+      s!"{d}}\n"
+
+partial def St.c (p : Place) (names : Said) (d : String) (k : Nat) (scalars : List (String × Nat) := [])
+    (optMode : Bool := false) (env : AbsEnv := []) (cudaOcc : Bool := false)
+    (bfly : List (String × String × String) := []) : St → String
   | .skip => ""
-  | .act o a i e => St.cAtom p names d scalars optMode env (.act o a i e)
-  | .swap a i b j => St.cAtom p names d scalars optMode env (.swap a i b j)
-  | .trade a i m b j o => St.cAtom p names d scalars optMode env (.trade a i m b j o)
+  | .act o a i e => St.cAtom p names d scalars optMode env cudaOcc bfly (.act o a i e)
+  | .swap a i b j => St.cAtom p names d scalars optMode env cudaOcc bfly (.swap a i b j)
+  | .trade a i m b j o => St.cAtom p names d scalars optMode env cudaOcc bfly (.trade a i m b j o)
   | .seq s t =>
       if !optMode then
-        s.c p names d k scalars false env ++ t.c p names d k scalars false env
+        s.c p names d k scalars false env false [] ++ t.c p names d k scalars false env false []
       else
         let flat := (St.seq s t).flat
         let runs := splitAtomicRuns flat
         let emitRun (idx : Nat) (isAtom : Bool) (sts : List St) : String :=
           if isAtom && sts.length >= 2 then
-            let used := names.map (·.1) ++ names.map (·.2)
-            let (binds, sts') := cseHoistBlock sts used (k * 8 + idx)
-            if binds.isEmpty then
-              String.join (sts.map fun st => st.c p names d (k + idx) scalars true env)
+            let (vecDecl, vecNames, stsVec) :=
+              match vecSharedQuad p sts (k * 8 + idx) with
+              | some (vnm, r, base, sts4) =>
+                  let bC := base.cWith p names scalars true env false bfly
+                  let decl := s!"{d}    const glean_u32x4 {vnm} = glean_ldg128_u32x4((const uint32_t *)&sh->{r.name}[{bC}]);\n"
+                  let ns := [
+                    (s!"{vnm}_x", s!"(({r.type}){vnm}.x)"),
+                    (s!"{vnm}_y", s!"(({r.type}){vnm}.y)"),
+                    (s!"{vnm}_z", s!"(({r.type}){vnm}.z)"),
+                    (s!"{vnm}_w", s!"(({r.type}){vnm}.w)")
+                  ]
+                  (decl, ns, sts4)
+              | none => ("", [], sts)
+            let namesV := vecNames ++ names
+            let used := namesV.map (·.1) ++ namesV.map (·.2)
+            let blkCap := if cudaOcc then (3 - min 3 (env.length / 3)) else 8
+            let (binds, sts') := cseHoistBlock stsVec used (k * 8 + idx) blkCap
+            if vecDecl.isEmpty && binds.isEmpty then
+              String.join (sts.map fun st => st.c p names d (k + idx) scalars true env cudaOcc bfly)
             else
               let tailExs := (sts'.map stAtomicExs).flatten
-              let (decls, env') := cseEmitBinds p names scalars env binds tailExs s!"{d}    " "\n"
-              let body := String.join (sts'.map fun st => St.cAtom p names (d ++ "    ") scalars true env' st)
-              s!"{d}\{\n{decls}{body}{d}}\n"
+              let (decls, env') := cseEmitBinds p namesV scalars env binds tailExs s!"{d}    " "\n" bfly
+              let body := String.join (sts'.map fun st => St.cAtom p namesV (d ++ "    ") scalars true env' cudaOcc bfly st)
+              s!"{d}\{\n{vecDecl}{decls}{body}{d}}\n"
           else
-            String.join (sts.map fun st => st.c p names d (k + idx) scalars true env)
+            String.join (sts.map fun st => st.c p names d (k + idx) scalars true env cudaOcc bfly)
         String.join (((List.range runs.length).zip runs).map fun (idx, (isAtom, sts)) => emitRun idx isAtom sts)
-  | .when c s => s!"{d}if ({bare (c.c p names scalars optMode)}) \{\n{s.c p names (d ++ "    ") k scalars optMode env}{d}}\n"
+  | .when c s => s!"{d}if ({bare (c.cWith p names scalars optMode env false bfly)}) \{\n{s.c p names (d ++ "    ") k scalars optMode env cudaOcc bfly}{d}}\n"
   | .let x e s =>
       let cx := if x == "sh" && !p.shared.isEmpty then s!"glean_let_sh_{k}" else cname x
       let names' := if cx == x then names else (x, cx) :: names
@@ -460,40 +657,45 @@ partial def St.c (p : Place) (names : Said) (d : String) (k : Nat) (scalars : Li
       let env' := (x, av) :: env
       let narrowI32 := optMode && av.fitsI32 && s.noWideI32Risk x p.decl env'
       let declLine :=
-        if narrowI32 then s!"{d}    const int32_t {cx} = (int32_t)({e.c p names scalars optMode});\n"
-        else s!"{d}    const __auto_type {cx} = {e.c p names scalars optMode};\n"
-      s!"{d}\{\n{declLine}{s.c p names' (d ++ "    ") (k + 1) scalars optMode env'}{d}}\n"
+        if narrowI32 then s!"{d}    const int32_t {cx} = (int32_t)({e.cWith p names scalars optMode env false bfly});\n"
+        else s!"{d}    const __auto_type {cx} = {e.cWith p names scalars optMode env false bfly};\n"
+      s!"{d}\{\n{declLine}{s.c p names' (d ++ "    ") (k + 1) scalars optMode env' cudaOcc bfly}{d}}\n"
   | .each u x e s =>
-      let cx := cname x
-      let envLoop := (x, AbsVal.loopIdx (e.absVal p.decl env)) :: env
-      let emitLoop : String :=
-        let indep := !p.nested && s.indep p.decl x
-        let simdOk := indep && !s.hasBranch
-        if simdOk then
-          -- By `glean.rounds_rev_eq_fwd`, cross-iteration independent loops commute identically in forward order,
-          -- unlocking canonical `#pragma omp simd` and forward hardware prefetching on both `fwd` and `back`.
-          s!"{d}\{\n{d}    const int32_t end{k} = (int32_t)({e.c p names scalars optMode});\n{d}    #ifdef _OPENMP\n{d}    #ifndef __CUDA_ARCH__\n{d}    #pragma omp simd\n{d}    #endif\n{d}    #endif\n{d}    for (int32_t {cx} = 0; {cx} < end{k}; {cx}++) \{\n{s.c p names (d ++ "        ") (k + 1) scalars optMode envLoop}{d}    }\n{d}}\n"
-        else if u then
-          s!"{d}for (int32_t {cx} = 0, end{k} = (int32_t)({e.c p names scalars optMode}); {cx} < end{k}; {cx}++) \{\n{s.c p names (d ++ "    ") (k + 1) scalars optMode envLoop}{d}}\n"
-        else
-          s!"{d}for (int32_t {cx} = (int32_t)({e.c p names scalars optMode}); {cx}-- > 0;) \{\n{s.c p names (d ++ "    ") (k + 1) scalars optMode envLoop}{d}}\n"
-      -- Unroll small constant inner leaf loops (`1 <= n <= 8`, proved exact by `rounds_unroll_*`).
-      match e with
-      | .num n =>
-          if n ≥ 1 && n ≤ 8 && !s.hasEach then
-            let idxs := if u then List.range n.toNat else (List.range n.toNat).reverse
-            String.join (idxs.map fun j => s.c p ((x, toString j) :: names) d (k + 1) scalars optMode ((x, AbsVal.const (Int.ofNat j)) :: env))
-          else emitLoop
-      | _ => emitLoop
+      let sl2Opt := if optMode && !p.nested then s.sl2LoopInfo p.decl x e else none
+      match sl2Opt with
+      | some (a, i, b, j, m) =>
+          emitSl2LoopC p names d scalars env bfly a i b j m e
+      | none =>
+        let cx := cname x
+        let envLoop := (x, AbsVal.loopIdx (e.absVal p.decl env)) :: env
+        let emitLoop : String :=
+          let indep := !p.nested && s.indep p.decl x
+          let simdOk := indep && !s.hasBranch
+          if simdOk then
+            -- By `glean.rounds_rev_eq_fwd`, cross-iteration independent loops commute identically in forward order,
+            -- unlocking canonical `#pragma omp simd` and forward hardware prefetching on both `fwd` and `back`.
+            s!"{d}\{\n{d}    const int32_t end{k} = (int32_t)({e.cWith p names scalars optMode env false bfly});\n{d}    #ifdef _OPENMP\n{d}    #ifndef __CUDA_ARCH__\n{d}    #pragma omp simd\n{d}    #endif\n{d}    #endif\n{d}    for (int32_t {cx} = 0; {cx} < end{k}; {cx}++) \{\n{s.c p names (d ++ "        ") (k + 1) scalars optMode envLoop cudaOcc bfly}{d}    }\n{d}}\n"
+          else if u then
+            s!"{d}for (int32_t {cx} = 0, end{k} = (int32_t)({e.cWith p names scalars optMode env false bfly}); {cx} < end{k}; {cx}++) \{\n{s.c p names (d ++ "    ") (k + 1) scalars optMode envLoop cudaOcc bfly}{d}}\n"
+          else
+            s!"{d}for (int32_t {cx} = (int32_t)({e.cWith p names scalars optMode env false bfly}); {cx}-- > 0;) \{\n{s.c p names (d ++ "    ") (k + 1) scalars optMode envLoop cudaOcc bfly}{d}}\n"
+        -- Unroll small constant inner leaf loops (`1 <= n <= 8`, proved exact by `rounds_unroll_*`).
+        match e with
+        | .num n =>
+            if n ≥ 1 && n ≤ 8 && !s.hasEach then
+              let idxs := if u then List.range n.toNat else (List.range n.toNat).reverse
+              String.join (idxs.map fun j => s.c p ((x, toString j) :: names) d (k + 1) scalars optMode ((x, AbsVal.const (Int.ofNat j)) :: env) cudaOcc bfly)
+            else emitLoop
+        | _ => emitLoop
   | .once out a i c s =>
       let r := p.decl.reg a; let at_ := placeAt p names scalars optMode a i; let z := p.decl.before a
       let now := match r.clock with | some (_, e) => e.c p (r.index.zip (cs p names scalars optMode i) ++ names) scalars optMode | none => "0"
-      if out then s!"{d}\{\n{d}    const int64_t now{k} = {now};\n{d}    glean_true(now{k} != {z} && ({r.type})now{k} == now{k} && {at_} != now{k});\n{d}    if ({at_} == {z} && {c.c p names scalars optMode}) \{\n{d}        {at_} = ({r.type})now{k};\n{s.c p names (d ++ "        ") (k + 1) scalars optMode env}{d}    }\n{d}}\n"
-      else s!"{d}if ({at_} == ({r.type})({now})) \{\n{s.c p names (d ++ "    ") (k + 1) scalars optMode env}{d}    {at_} = {z};\n{d}    glean_true({c.c p names scalars optMode});\n{d}} else glean_true(!({at_} == {z} && {c.c p names scalars optMode}));\n"
+      if out then s!"{d}\{\n{d}    const int64_t now{k} = {now};\n{d}    glean_true(now{k} != {z} && ({r.type})now{k} == now{k} && {at_} != now{k});\n{d}    if ({at_} == {z} && {c.c p names scalars optMode}) \{\n{d}        {at_} = ({r.type})now{k};\n{s.c p names (d ++ "        ") (k + 1) scalars optMode env cudaOcc bfly}{d}    }\n{d}}\n"
+      else s!"{d}if ({at_} == ({r.type})({now})) \{\n{s.c p names (d ++ "    ") (k + 1) scalars optMode env cudaOcc bfly}{d}    {at_} = {z};\n{d}    glean_true({c.c p names scalars optMode});\n{d}} else glean_true(!({at_} == {z} && {c.c p names scalars optMode}));\n"
   | .given f l _ ts s =>
       let call := (p.look f).c (cs p names scalars optMode l)
       let sum := " + ".intercalate (ts.filterMap fun t => (p.tables.find? (·.name == t)).bind fun t => if t.all == "" then none else some s!"glean_sum(&{t.all}, sizeof({t.all}))")
-      let body := s.c p names (d ++ "    ") (k + 1) scalars optMode env
+      let body := s.c p names (d ++ "    ") (k + 1) scalars optMode env cudaOcc bfly
       if sum == "" then s!"{d}\{\n{d}    {call}\n{body}{d}}\n"
       else s!"{d}\{\n{d}    {call}\n#ifdef GLEAN_TRUE\n{d}    const uint64_t saw{k} = {sum};\n#endif\n{body}#ifdef GLEAN_TRUE\n{d}    {call}\n{d}    glean_true(saw{k} == {sum});\n#endif\n{d}}\n"
   | .lend a n s => let r := p.decl.reg a
@@ -501,10 +703,10 @@ partial def St.c (p : Place) (names : Said) (d : String) (k : Nat) (scalars : Li
       if n >= 1 && n <= 8 && s.constWire a n then
         let decls := String.join ((List.range n).map fun j => s!"{d}    {r.type} {a}_{j} = 0;\n")
         let asks := if s.strung p.decl a then "" else String.join ((List.range n).map fun j => s!"{d}    glean_true({a}_{j} == 0);\n")
-        s!"{d}\{\n{decls}{s.c p names (d ++ "    ") k ((a, n) :: scalars) optMode env}{asks}{d}}\n"
+        s!"{d}\{\n{decls}{s.c p names (d ++ "    ") k ((a, n) :: scalars) optMode env cudaOcc bfly}{asks}{d}}\n"
       else
         let asks := if s.strung p.decl a then "" else String.join ((List.range n).map fun j => s!"{d}    glean_true({a}[{j}] == 0);\n")
-        s!"{d}\{\n{d}    {r.type} {a}[{n}] = \{ 0 };\n{s.c p names (d ++ "    ") k scalars optMode env}{asks}{d}}\n"
+        s!"{d}\{\n{d}    {r.type} {a}[{n}] = \{ 0 };\n{s.c p names (d ++ "    ") k scalars optMode env cudaOcc bfly}{asks}{d}}\n"
 
 /-- unwrap outer LICM-hoisted `.let` bindings around a CUDA-eligible statement. -/
 private def unwrapCudaLets : St → List (String × Ex) × St
@@ -555,20 +757,31 @@ private def emitCudaLets (p : Place) (bs : List (String × Ex)) (d : String) (op
   go bs 0 [] env ""
 
 /-- emit a single CUDA stage body with warp-convergent hardware `when` vacuum skip (`__any_sync`)
-    when the loop body is a top-level `.when c inner`. -/
+    when the loop body is a top-level `.when c inner`, and kernel-proved `__shfl_xor_sync` warp-butterfly
+    lowering (`glean.warp_bfly_same_warp`) for warp-aligned (`N % 32 == 0`) branch-free XOR-indexed reads. -/
 private def emitCudaStageBody (p : Place) (bs : List (String × Ex)) (x : String) (tidExpr boundC : String)
-    (body : St) (d : String) (optMode : Bool) : String :=
+    (boundEx : Ex) (body : St) (d : String) (optMode : Bool) (cudaOcc : Bool := false) : String :=
   let cx := cname x
   let (letDecls, letNames, letEnv) := emitCudaLets p bs d optMode []
-  let loopEnv := (x, AbsVal.loopIdx (Ex.num 256 |>.absVal p.decl letEnv)) :: letEnv
+  let loopEnv := (x, AbsVal.loopIdx (boundEx.absVal p.decl letEnv)) :: letEnv
   match body.flat with
   | [.when cond inner] =>
-      let condC := bare (cond.c p letNames [] optMode)
-      let innerC := inner.c p letNames (d ++ "            ") 0 [] optMode loopEnv
+      let condC := bare (cond.cWith p letNames [] optMode letEnv false [])
+      let innerC := inner.c p letNames (d ++ "            ") 0 [] optMode loopEnv cudaOcc []
       s!"{d}\{\n{letDecls}{d}    const int32_t {cx} = {tidExpr};\n{d}    const int glean_c_ = ({cx} < (int32_t)({boundC})) && (int)({condC});\n{d}    if (__any_sync(0xffffffffu, glean_c_)) \{\n{d}        if (glean_c_) \{\n{innerC}{d}        }\n{d}    }\n{d}}\n"
   | _ =>
-      let bodyC := body.c p letNames (d ++ "        ") 0 [] optMode loopEnv
-      s!"{d}\{\n{letDecls}{d}    const int32_t {cx} = {tidExpr};\n{d}    if ({cx} < (int32_t)({boundC})) \{\n{bodyC}{d}    }\n{d}}\n"
+      let warpAligned : Bool :=
+        match boundEx with
+        | .num n => n > 0 && n % 32 == 0
+        | _ => false
+      let bfRegs := if optMode && warpAligned && !body.hasBranch then body.bflyRegs p.decl x else []
+      let bflyMap := ((List.range bfRegs.length).zip bfRegs).map fun (j, rname) => (rname, x, s!"_g_shfl_{j}")
+      let bflyPreloads := String.join (bflyMap.map fun (rname, _, lvar) =>
+        let r := p.decl.reg rname
+        let readSelf := fill (p.read r) r.index [cx]
+        s!"{d}        const int32_t {lvar} = (int32_t)({readSelf});\n")
+      let bodyC := body.c p letNames (d ++ "        ") 0 [] optMode loopEnv cudaOcc bflyMap
+      s!"{d}\{\n{letDecls}{d}    const int32_t {cx} = {tidExpr};\n{d}    if ({cx} < (int32_t)({boundC})) \{\n{bflyPreloads}{bodyC}{d}    }\n{d}}\n"
 
 /-- emit portable sm_75/sm_86 CUDA kernels & launchers for `St.indep`-certified laws,
     automatically fusing `>= 2` consecutive small-bound (`1 <= N <= 256`) stages into ONE single-CTA
@@ -591,13 +804,13 @@ def St.cudaKernels (p : Place) (name args : String) (s : St) (back : Bool) (optM
       match fusedN, grp with
       | some n, _ :: _ :: _ =>
           -- Multi-stage fused single-CTA kernel (`1 <= N <= 256`): 1 launch, stages separated by `__syncthreads()`.
-          let stageBlocks := grp.map fun (bs, x, _, body) =>
-            emitCudaStageBody p bs x "(int32_t)threadIdx.x" (toString n) body "    " optMode
+          let stageBlocks := grp.map fun (bs, x, bound, body) =>
+            emitCudaStageBody p bs x "(int32_t)threadIdx.x" (toString n) bound body "    " optMode cudaOcc
           let joined := "    GLEAN_STAGE_BARRIER();\n".intercalate stageBlocks
           s!"__global__{lb} void glean_k_{name}{suf}_{gidx}({args}) \{\n{shUnused}{outerDecls}{joined}}\n"
       | _, [(bs, x, bound, body)] =>
           let bC := bound.c p [] [] optMode
-          let stageCode := emitCudaStageBody p bs x "(glean_base_ + (int32_t)threadIdx.x)" "glean_n_" body "        " optMode
+          let stageCode := emitCudaStageBody p bs x "(glean_base_ + (int32_t)threadIdx.x)" "glean_n_" bound body "        " optMode cudaOcc
           s!"__global__{lb} void glean_k_{name}{suf}_{gidx}({args}) \{\n{shUnused}{outerDecls}    const int32_t glean_n_ = (int32_t)({bC});\n    for (int32_t glean_base_ = (int32_t)(blockIdx.x * blockDim.x); glean_base_ < glean_n_; glean_base_ += (int32_t)(gridDim.x * blockDim.x)) \{\n{stageCode}    }\n}\n"
       | _, _ => "")
     let argNames :=
@@ -704,10 +917,10 @@ def St.sl2JumpC (p : Place) (stepsVar : String) (optMode : Bool := false) (s : S
 
 /-- a step, out and back (plus optional portable CUDA & auto-rotor / O(log T) SL(2,Z) jump helpers) -/
 def St.print (s : St) (p : Place) (name args : String) (emitCuda : Bool := false) (optMode : Bool := false) (cudaOcc : Bool := false) : String :=
-  let s' := if optMode then s.optimize p.decl else s
+  let s' := if optMode then s.optimizeWith p.decl cudaOcc else s
   let qual := if emitCuda then "static inline __attribute__((unused)) GLEAN_HD void" else "static void"
   let shUnused := if !p.shared.isEmpty && ((args.splitOn "*sh").length > 1 || (args.splitOn " sh").length > 1) then "    (void)sh;\n" else ""
-  let base := s!"{qual} {name}({args}) \{\n{shUnused}{s'.c p [] "    " 0 [] optMode []}}\n{qual} {name}_back({args}) \{\n{shUnused}{s'.back.c p [] "    " 0 [] optMode []}}\n"
+  let base := s!"{qual} {name}({args}) \{\n{shUnused}{s'.c p [] "    " 0 [] optMode [] cudaOcc []}}\n{qual} {name}_back({args}) \{\n{shUnused}{s'.back.c p [] "    " 0 [] optMode [] cudaOcc []}}\n"
   let cuda := if !emitCuda then "" else
     (s'.cudaKernels p name args false optMode cudaOcc).getD "" ++ (s'.back.cudaKernels p name args true optMode cudaOcc).getD ""
   let rotor :=
@@ -725,13 +938,13 @@ def St.print (s : St) (p : Place) (name args : String) (emitCuda : Bool := false
     else ""
   base ++ cuda ++ rotor
 
-def Fn.c (p : Place) (f : Fn) (optMode : Bool := false) : String :=
+def Fn.c (p : Place) (f : Fn) (optMode : Bool := false) (cudaOcc : Bool := false) : String :=
   let body := if optMode then f.body.opt else f.body
   let sig := s!"static inline __attribute__((unused)) GLEAN_HD int64_t {f.name}({if f.args.isEmpty then "void" else ", ".intercalate (f.args.map fun a => s!"int64_t {cname a}")})"
   if !optMode then
     s!"{sig} \{ return {bare (body.c p [] [] false)}; }\n"
   else
-    let (binds, finalEx) := cseHoist body f.args
+    let (binds, finalEx) := cseHoist body f.args (if cudaOcc then 4 else 12)
     if binds.isEmpty then
       s!"{sig} \{ return {bare (finalEx.c p [] [] true)}; }\n"
     else
@@ -740,15 +953,19 @@ def Fn.c (p : Place) (f : Fn) (optMode : Bool := false) : String :=
 /-- the bytes of a world, as c counts them -/
 def Place.bytes (p : Place) : String := " + ".intercalate ((p.regs.filter (·.2 ≠ [])).map fun (r, n) => " * ".intercalate (s!"sizeof({r.type})" :: n.map (s!"({·})")))
 /-- the memory of a world that glean lays out itself: every byte of it belongs to a register -/
-def Place.print (p : Place) (optMode : Bool := false) : String :=
+def Place.print (p : Place) (optMode : Bool := false) (emitCuda : Bool := false) (cudaOcc : Bool := false) : String :=
   let own := p.regs.filter (·.2 ≠ [])
   let shOwn := p.shared.filter (·.2 ≠ [])
   let layoutDims (n : List String) : List String := if p.soa && n.length == 2 then n.reverse else n
+  let shVecHelpers :=
+    if !(optMode || emitCuda) then ""
+    else String.join ((alignedSharedU32 p).map fun (r, _, _) =>
+      s!"static inline __attribute__((unused)) GLEAN_HD glean_u32x4 glean_sh_load4_{r.name}(const {p.name}_shared *GLEAN_RESTRICT sh, int32_t q) \{ return glean_ldg128_u32x4((const uint32_t *)&sh->{r.name}[(size_t)q * 4u]); }\n")
   let shDecl := if shOwn.isEmpty then "" else
-    s!"typedef struct {p.name}_shared \{\n" ++ String.join (shOwn.map fun (r, n) => s!"    {r.type} {r.name}{String.join ((layoutDims n).map fun k => s!"[{k}]")};\n") ++ s!"} {p.name}_shared;\n_Static_assert(sizeof({p.name}_shared) == {" + ".intercalate (shOwn.map fun (r, n) => " * ".intercalate (s!"sizeof({r.type})" :: n.map (s!"({·})")))}, \"every byte is a shared register's\");\n"
+    s!"typedef struct {p.name}_shared \{\n" ++ String.join (shOwn.map fun (r, n) => s!"    {r.type} {r.name}{String.join ((layoutDims n).map fun k => s!"[{k}]")};\n") ++ s!"} {p.name}_shared;\n_Static_assert(sizeof({p.name}_shared) == {" + ".intercalate (shOwn.map fun (r, n) => " * ".intercalate (s!"sizeof({r.type})" :: n.map (s!"({·})")))}, \"every byte is a shared register's\");\n{shVecHelpers}"
   let ownDecl := if own.isEmpty then "" else
     s!"typedef struct {p.name} \{\n" ++ String.join (own.map fun (r, n) => s!"    {r.type} {r.name}{String.join ((layoutDims n).map fun k => s!"[{k}]")};\n") ++ s!"} {p.name};\n_Static_assert(sizeof({p.name}) == {" + ".intercalate (own.map fun (r, n) => " * ".intercalate (s!"sizeof({r.type})" :: n.map (s!"({·})")))}, \"every byte is a register's\");\n"
-  String.join (p.fns.map (Fn.c p · optMode)) ++ shDecl ++ ownDecl
+  String.join (p.fns.map (Fn.c p · optMode cudaOcc)) ++ shDecl ++ ownDecl
 
 def headBase : String := "#ifndef GLEAN_SAID_BASE
 #define GLEAN_SAID_BASE
@@ -1283,8 +1500,82 @@ static inline __attribute__((unused)) GLEAN_HD int64_t glean_popc64(int64_t a) {
 #endif
 "
 
+def headLop3 : String := "#ifndef GLEAN_SAID_LOP3
+#define GLEAN_SAID_LOP3
+/* proof-carrying PTX lop3.b32 3-input boolean fusion (kernel-proved in glean.opt: lop3_mux_exact, lop3_and_xor_exact, lop3_xor_and_exact, lop3_maj3_exact, lop3_chi_exact, lop3_xor3_exact) */
+static inline __attribute__((unused)) GLEAN_HD uint32_t glean_lop3_u32(uint32_t a, uint32_t b, uint32_t c, uint32_t imm) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    uint32_t r = 0u;
+    switch (imm & 0xFFu) {
+        case 0xD8u: asm(\"lop3.b32 %0, %1, %2, %3, 0xD8;\" : \"=r\"(r) : \"r\"(a), \"r\"(b), \"r\"(c)); return r;
+        case 0xE4u: asm(\"lop3.b32 %0, %1, %2, %3, 0xE4;\" : \"=r\"(r) : \"r\"(a), \"r\"(b), \"r\"(c)); return r;
+        case 0x78u: asm(\"lop3.b32 %0, %1, %2, %3, 0x78;\" : \"=r\"(r) : \"r\"(a), \"r\"(b), \"r\"(c)); return r;
+        case 0x6Au: asm(\"lop3.b32 %0, %1, %2, %3, 0x6A;\" : \"=r\"(r) : \"r\"(a), \"r\"(b), \"r\"(c)); return r;
+        case 0x60u: asm(\"lop3.b32 %0, %1, %2, %3, 0x60;\" : \"=r\"(r) : \"r\"(a), \"r\"(b), \"r\"(c)); return r;
+        case 0x28u: asm(\"lop3.b32 %0, %1, %2, %3, 0x28;\" : \"=r\"(r) : \"r\"(a), \"r\"(b), \"r\"(c)); return r;
+        case 0xE8u: asm(\"lop3.b32 %0, %1, %2, %3, 0xE8;\" : \"=r\"(r) : \"r\"(a), \"r\"(b), \"r\"(c)); return r;
+        case 0xD2u: asm(\"lop3.b32 %0, %1, %2, %3, 0xD2;\" : \"=r\"(r) : \"r\"(a), \"r\"(b), \"r\"(c)); return r;
+        case 0x96u: asm(\"lop3.b32 %0, %1, %2, %3, 0x96;\" : \"=r\"(r) : \"r\"(a), \"r\"(b), \"r\"(c)); return r;
+        default: break;
+    }
+#endif
+    switch (imm & 0xFFu) {
+        case 0xD8u: return ((a ^ b) & c) ^ a;
+        case 0xE4u: return ((a ^ b) & c) ^ b;
+        case 0x78u: return a ^ (b & c);
+        case 0x6Au: return (a & b) ^ c;
+        case 0x60u: return a & (b ^ c);
+        case 0x28u: return (a ^ b) & c;
+        case 0xE8u: return (a & b) | (c & (a | b));
+        case 0xD2u: return a ^ ((~b) & c);
+        case 0x96u: return a ^ b ^ c;
+        default: {
+            uint32_t r = 0u;
+            if (imm & 0x01u) r |= (~a) & (~b) & (~c);
+            if (imm & 0x02u) r |= (~a) & (~b) & ( c);
+            if (imm & 0x04u) r |= (~a) & ( b) & (~c);
+            if (imm & 0x08u) r |= (~a) & ( b) & ( c);
+            if (imm & 0x10u) r |= ( a) & (~b) & (~c);
+            if (imm & 0x20u) r |= ( a) & (~b) & ( c);
+            if (imm & 0x40u) r |= ( a) & ( b) & (~c);
+            if (imm & 0x80u) r |= ( a) & ( b) & ( c);
+            return r;
+        }
+    }
+}
+#endif
+"
+
+def headCudaVec : String := "#ifndef GLEAN_SAID_CUDA_VEC
+#define GLEAN_SAID_CUDA_VEC
+/* coalesced 128-bit shared N4 load (LDG.E.128 on sm_75+/sm_86, 0 LDGSTS) & warp-shuffle butterfly (__shfl_xor_sync) */
+typedef struct { uint32_t x, y, z, w; } glean_u32x4;
+static inline __attribute__((unused)) GLEAN_HD glean_u32x4 glean_ldg128_u32x4(const uint32_t *GLEAN_RESTRICT p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+    const uint4 v = __ldg((const uint4 *)p);
+    glean_u32x4 r; r.x = v.x; r.y = v.y; r.z = v.z; r.w = v.w; return r;
+#elif defined(__CUDA_ARCH__)
+    const uint4 v = *(const uint4 *)p;
+    glean_u32x4 r; r.x = v.x; r.y = v.y; r.z = v.z; r.w = v.w; return r;
+#else
+    glean_u32x4 r;
+    r.x = p[0]; r.y = p[1]; r.z = p[2]; r.w = p[3];
+    return r;
+#endif
+}
+static inline __attribute__((unused)) GLEAN_HD int32_t glean_shfl_xor_i32(int32_t v, int32_t lane_mask) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    return __shfl_xor_sync(0xffffffffu, v, lane_mask, 32);
+#else
+    (void)lane_mask;
+    return v;
+#endif
+}
+#endif
+"
+
 def headEnd : String := ""
-def head : String := headBase ++ headFixedQ ++ headIeeeFloat ++ headWhole64 ++ headTrade ++ headBarrett ++ headBitOps ++ headEnd
+def head : String := headBase ++ headFixedQ ++ headIeeeFloat ++ headWhole64 ++ headTrade ++ headBarrett ++ headBitOps ++ headLop3 ++ headCudaVec ++ headEnd
 
 /-! ### why a step is refused -/
 
@@ -1670,13 +1961,46 @@ def hasBarrettMods : List Ex → Bool
   | e :: l => e.hasBarrettMod || hasBarrettMods l
 end
 
+mutual
+def Ex.hasLop3 : Ex → Bool
+  | .num _ | .var _ => false
+  | .at _ i => hasLop3s i
+  | .seen f i => (matchLop3 (.seen f i)).isSome || hasLop3s i
+def hasLop3s : List Ex → Bool
+  | [] => false
+  | e :: l => e.hasLop3 || hasLop3s l
+end
+
+def St.hasLop3 (D : Decl) : St → Bool
+  | .skip => false
+  | .act o a i e =>
+      let r := D.reg a
+      let flipHit := o == .flip && whole r && (r.type == "uint32_t" || r.type == "int32_t") && (matchFlipLop3 e).isSome
+      flipHit || e.hasLop3 || hasLop3s i
+  | .swap _ i _ j => hasLop3s i || hasLop3s j
+  | .trade _ i m _ j n => m.hasLop3 || n.hasLop3 || hasLop3s i || hasLop3s j
+  | .seq s t => s.hasLop3 D || t.hasLop3 D
+  | .when c s => c.hasLop3 || s.hasLop3 D
+  | .let _ e s => e.hasLop3 || s.hasLop3 D
+  | .each _ _ n s => n.hasLop3 || s.hasLop3 D
+  | .once _ _ i c s => c.hasLop3 || hasLop3s i || s.hasLop3 D
+  | .given _ l _ _ s => hasLop3s l || s.hasLop3 D
+  | .lend _ _ s => s.hasLop3 D
+
+def St.hasCudaBfly (D : Decl) : St → Bool
+  | .each _ x _ s => !(s.bflyRegs D x).isEmpty || s.hasCudaBfly D
+  | .seq s t => s.hasCudaBfly D || t.hasCudaBfly D
+  | .when _ s | .let _ _ s | .once _ _ _ _ s | .given _ _ _ _ s | .lend _ _ s => s.hasCudaBfly D
+  | _ => false
+
 /-- demand-driven minimal runtime header: emits only helper slices actually referenced by the world and its laws,
     guaranteeing 0-libm, 0-FMA, and 0-import wasm32 cleanliness for all integer and fixed-point worlds. -/
-def headFor (p : Place) (laws : List Law) (optMode : Bool := false) : String :=
+def headFor (p : Place) (laws : List Law) (optMode : Bool := false) (emitCuda : Bool := false) (cudaOcc : Bool := false) : String :=
   if p.name == "glean_machine" then head
   else
+  let optSteps := laws.map fun l => if optMode then l.step.optimizeWith p.decl cudaOcc else l.step
   let allExs :=
-    (laws.map fun l => l.step.exs).flatten ++
+    (optSteps.map St.exs).flatten ++
     (p.regs.filterMap fun (r, _) => r.clock.map (·.2)) ++
     (p.fns.map (·.body))
   let allCalls := callss allExs
@@ -1684,12 +2008,15 @@ def headFor (p : Place) (laws : List Law) (optMode : Bool := false) : String :=
   let needIeee := allCalls.any ieeeNames.contains
   let needWhole64 := allCalls.any whole64Names.contains
   let needBitOps := allCalls.any bitOpNames.contains
-  let needTrade := laws.any fun l => l.step.hasTrade
+  let needTrade := optSteps.any St.hasTrade
   let needRingBarrett := p.regs.any fun (r, _) => !whole r && !(bits r && r.ring.lo == 0) && (barrettMu r.ring.m).isSome
   let needBarrett := optMode && (hasBarrettMods allExs || needRingBarrett)
+  let needLop3 := optMode && (hasLop3s allExs || optSteps.any (·.hasLop3 p.decl))
+  let needCudaVec := (optMode || emitCuda) && (!(alignedSharedU32 p).isEmpty || (emitCuda && optSteps.any (·.hasCudaBfly p.decl)))
   headBase ++ (if needFixed then headFixedQ else "") ++ (if needIeee then headIeeeFloat else "") ++
     (if needWhole64 then headWhole64 else "") ++ (if needBitOps then headBitOps else "") ++
-    (if needTrade then headTrade else "") ++ (if needBarrett then headBarrett else "") ++ headEnd
+    (if needTrade then headTrade else "") ++ (if needBarrett then headBarrett else "") ++
+    (if needLop3 then headLop3 else "") ++ (if needCudaVec then headCudaVec else "") ++ headEnd
 
 /-! ### wave f1: fail-closed pure-lean `SISL` L1 incremental vault verifier & IR exporter -/
 
@@ -1786,7 +2113,7 @@ def Place.seal (p : Place) (above : String) (laws : List Law) (optMode : Bool :=
   let foreign := (if above == "" then [] else [above]) ++ (p.regs.filter fun (r, n) => n = [] && !p.lent.contains r.name && !p.nests.contains r.name).map (·.1.place) ++ p.tables.map (·.place) ++ p.looks.map (·.call)
     ++ laws.filterMap (fun l => if l.named then none else some l.args) ++ ((laws.map fun l => p.asks l.step).flatten).eraseDups
   let said := laws.map fun l =>
-    let st := if optMode then l.step.optimize p.decl else l.step
+    let st := if optMode then l.step.optimizeWith p.decl cudaOcc else l.step
     let roof := if optMode then s!", \"roofline\": {jstr st.rooflineRegime}" else ""
     s!"\{\"name\": {jstr l.name}, \"given\": {jstr l.args}, \"rungs\": {st.rungs}, \"indep\": {st.indepCount p.decl}, \"borrows\": {st.lends.length}, \"strung\": {(st.lends.filter fun (a, s) => s.strung p.decl a && s.back.strung p.decl a).length}, \"asks\": {jlist ((p.asks st).map jstr)}{roof}}"
   let layout := if p.nested then s!" \"nested\": true, \"cursor_bytes\": {cursorBytes p.regs}, \"nest\": {jlist (p.nests.map jstr)}," else ""
@@ -1828,7 +2155,7 @@ def speak (above : String) (p : Place) (laws : List Law) : IO Unit := do
   else
     let bound := if p.nested then s!"_Static_assert(sizeof({p.name}) <= 4096, \"nested cursor exceeds 4096 bytes\");\n" else ""
     let nest := if p.nests.isEmpty then "" else "/* a register of the nest has a place at every address. it is known by its name, the cursor reaches it through these two, and whoever holds the nest says them */\n#include <stdint.h>\nuint64_t glean_nest_get(const void *cursor, uint64_t name, uint64_t at);\nuint64_t *glean_nest_put(void *cursor, uint64_t name, uint64_t at);\n"
-    let code := nest ++ headFor p laws optMode ++ above ++ p.print optMode ++ bound ++ String.join (laws.map (Law.print · emitCuda optMode cudaOcc))
+    let code := nest ++ headFor p laws optMode emitCuda cudaOcc ++ above ++ p.print optMode emitCuda cudaOcc ++ bound ++ String.join (laws.map (Law.print · emitCuda optMode cudaOcc))
     if let some outPath := (← IO.getEnv "GLEAN_OUT") then
       IO.FS.writeFile outPath code
     else
