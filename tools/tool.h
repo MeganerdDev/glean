@@ -133,6 +133,40 @@ TOOL void spit(const char *path, const void *data, size_t n) {
     if (!f || fwrite(data, 1, n, f) != n || fclose(f)) die("%s cannot be written: %s", path, strerror(errno));
 }
 TOOL void spit_text(const char *path, const char *text) { spit(path, text, strlen(text)); }
+TOOL void spit_atomic(const char *path, const void *data, size_t n) {
+    char *tmp = say("%s.tmp.%ld", path, (long)getpid());
+    spit(tmp, data, n);
+    if (rename(tmp, path)) { unlink(tmp); die("%s cannot be replaced: %s", path, strerror(errno)); }
+    free(tmp);
+}
+TOOL int default_jobs(const char *env_name, int max_default) {
+    const char *v = env_name ? getenv(env_name) : NULL;
+    if (v && *v) {
+        char *end = NULL; long n = strtol(v, &end, 10);
+        if (end && !*end && n >= 1) return n > 64 ? 64 : (int)n;
+    }
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n < 1) n = 1;
+    if (max_default > 0 && n > max_default) n = max_default;
+    return (int)n;
+}
+TOOL char *find_ccache(void) {
+    const char *use = getenv("USE_CCACHE");
+    if (use && !strcmp(use, "0")) return NULL;
+    const char *path = getenv("PATH");
+    if (path && *path) {
+        char *p = copy_of(path);
+        for (char *dir = strtok(p, ":"); dir; dir = strtok(NULL, ":")) {
+            if (!*dir) continue;
+            char *cand = say("%s/ccache", dir);
+            if (!access(cand, X_OK)) { free(p); return cand; }
+            free(cand);
+        }
+        free(p);
+    }
+    if (!access("/usr/bin/ccache", X_OK)) return copy_of("/usr/bin/ccache");
+    return NULL;
+}
 TOOL int is_file(const char *p) { struct stat st; return !stat(p, &st) && S_ISREG(st.st_mode); }
 TOOL int is_dir(const char *p) { struct stat st; return !stat(p, &st) && S_ISDIR(st.st_mode); }
 TOOL int is_link(const char *p) { struct stat st; return !lstat(p, &st) && S_ISLNK(st.st_mode); }
@@ -168,6 +202,14 @@ TOOL void copy_file(const char *src, const char *dst) {
 TOOL void relink(const char *target, const char *path) {
     if (is_link(path)) unlink(path);
     if (symlink(target, path)) die("%s -> %s: %s", path, target, strerror(errno));
+}
+TOOL void relink_if_needed(const char *target, const char *path) {
+    if (is_link(path)) {
+        char cur[PATH_MAX];
+        ssize_t n = readlink(path, cur, sizeof cur - 1);
+        if (n >= 0) { cur[n] = 0; if (!strcmp(cur, target)) return; }
+    }
+    relink(target, path);
 }
 // a tree copied as it is, a link staying a link
 TOOL void copy_tree(const char *src, const char *dst) {
