@@ -2,6 +2,92 @@
 // diagnostics, and glean restores a branch it has already checked.
 #include "tool.h"
 
+#ifdef _WIN32
+typedef struct { HANDLE proc; HANDLE in; HANDLE out; } Server;
+
+static Server start(const char *binary, const char *cwd, const char *log) {
+    SECURITY_ATTRIBUTES sa = { sizeof(SECURITY_ATTRIBUTES), NULL, TRUE };
+    HANDLE to_r = NULL, to_w = NULL, from_r = NULL, from_w = NULL;
+    if (!CreatePipe(&to_r, &to_w, &sa, 0) || !CreatePipe(&from_r, &from_w, &sa, 0)) {
+        die("editor: CreatePipe failed (%lu)", (unsigned long)GetLastError());
+    }
+    SetHandleInformation(to_w, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(from_r, HANDLE_FLAG_INHERIT, 0);
+    HANDLE err_h = CreateFileA(log, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (err_h == INVALID_HANDLE_VALUE) die("editor: cannot open %s", log);
+    const char *env_mods[] = { "GLEAN_TRACE=1", "LEAN_SYSROOT", "LEAN_WORKER_PATH", "LEAN_PATH", NULL };
+    How eh = {0}; eh.env = env_mods;
+    char *env_block = win_build_env_block(eh);
+    Buf cmd = {0}; put(&cmd, "", 0);
+    win_quote_arg(&cmd, binary);
+    add(&cmd, " --server -Dserver.reportDelayMs=0");
+    STARTUPINFOA si;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = to_r;
+    si.hStdOutput = from_w;
+    si.hStdError = err_h;
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof pi);
+    fflush(NULL);
+    BOOL ok = CreateProcessA(NULL, cmd.s, NULL, NULL, TRUE, 0, env_block, cwd, &si, &pi);
+    DWORD err = ok ? 0 : GetLastError();
+    free(cmd.s); free(env_block);
+    CloseHandle(to_r); CloseHandle(from_w); CloseHandle(err_h);
+    if (!ok) {
+        CloseHandle(to_w); CloseHandle(from_r);
+        die("editor: CreateProcessA failed for %s (%lu)", binary, (unsigned long)err);
+    }
+    CloseHandle(pi.hThread);
+    return (Server){ pi.hProcess, to_w, from_r };
+}
+static void send_msg(Server *s, const char *body) {
+    char *all = say("Content-Length: %zu\r\n\r\n%s", strlen(body), body); size_t n = strlen(all), sent = 0;
+    while (sent < n) {
+        DWORD wrote = 0;
+        DWORD chunk = (n - sent) > 65536u ? 65536u : (DWORD)(n - sent);
+        if (!WriteFile(s->in, all + sent, chunk, &wrote, NULL) || wrote == 0) die("editor: the server closed its input");
+        sent += (size_t)wrote;
+    }
+    free(all);
+}
+static const J *receive(Server *s) {
+    Buf head = {0}; put(&head, "", 0); char c = 0;
+    while (head.n < 4 || memcmp(head.s + head.n - 4, "\r\n\r\n", 4)) {
+        DWORD got = 0;
+        if (!ReadFile(s->out, &c, 1, &got, NULL) || got == 0) die("editor: the language server closed its output");
+        put(&head, &c, 1);
+    }
+    size_t length = 0; List l = lines(head.s);
+    for (size_t i = 0; i < l.n; i++) if (!strncasecmp(l.v[i], "content-length:", 15)) length = (size_t)strtoul(l.v[i] + 15, NULL, 10);
+    char *body = need(length + 1); size_t got_tot = 0;
+    while (got_tot < length) {
+        DWORD got = 0;
+        DWORD chunk = (length - got_tot) > 65536u ? 65536u : (DWORD)(length - got_tot);
+        if (!ReadFile(s->out, body + got_tot, chunk, &got, NULL) || got == 0) die("editor: the language server closed its output");
+        got_tot += (size_t)got;
+    }
+    const char *why; const J *j = json(body, &why); if (!j) die("editor: the server said something that is not json: %s", why);
+    return j;
+}
+static void stop_server(Server *s) {
+    CloseHandle(s->in);
+    WaitForSingleObject(s->proc, 120000u);
+    CloseHandle(s->proc);
+    CloseHandle(s->out);
+}
+static char *file_uri(const char *path) {
+    if (path[0] && path[1] == ':') return say("file:///%s", path);
+    return say("file://%s", path);
+}
+static const char *tmp_root(void) {
+    const char *t = getenv("TEMP");
+    if (!t || !*t) t = getenv("TMP");
+    return (t && *t) ? t : ".";
+}
+#else
 typedef struct { pid_t pid; int in, out; } Server;
 
 static void late(int s) { (void)s; const char m[] = "editor: the server did not answer in 120 s\n"; if (write(2, m, sizeof m - 1)) {} _exit(1); }
@@ -19,7 +105,7 @@ static Server start(const char *binary, const char *cwd, const char *log) {
     close(to[0]); close(from[1]);
     return (Server){pid, to[1], from[0]};
 }
-static void send(Server *s, const char *body) {
+static void send_msg(Server *s, const char *body) {
     char *all = say("Content-Length: %zu\r\n\r\n%s", strlen(body), body); size_t n = strlen(all), sent = 0;
     while (sent < n) { ssize_t k = write(s->in, all + sent, n - sent); if (k < 0) { if (errno == EINTR) continue; die("editor: the server closed its input"); } sent += (size_t)k; }
     free(all);
@@ -34,12 +120,20 @@ static const J *receive(Server *s) {
     const char *why; const J *j = json(body, &why); if (!j) die("editor: the server said something that is not json: %s", why);
     return j;
 }
+static void stop_server(Server *s) {
+    close(s->in); int st; while (waitpid(s->pid, &st, 0) < 0 && errno == EINTR) {}
+    close(s->out);
+}
+static char *file_uri(const char *path) { return say("file://%s", path); }
+static const char *tmp_root(void) { return getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp"; }
+#endif
+
 // what the server says of one version of the document, up to its answer to the ticket: each diagnostic's severity, words and range
 static char *until(Server *s, long long ticket, long long version, const char *uri, int *wrong) {
     char *said = NULL;
     for (;;) {
         const J *e = receive(s), *method = at(e, "method"), *id = at(e, "id");
-        if (method && id) { Buf b = {0}; add(&b, "{\"jsonrpc\": \"2.0\", \"id\": "); json_out(&b, id); add(&b, ", \"result\": null}"); send(s, b.s); }
+        if (method && id) { Buf b = {0}; add(&b, "{\"jsonrpc\": \"2.0\", \"id\": "); json_out(&b, id); add(&b, ", \"result\": null}"); send_msg(s, b.s); }
         else if (is_whole(id) && id->i == ticket) { if (at(e, "error")) { Buf b = {0}; json_out(&b, e); die("editor: %s", b.s); } return said; }
         else if (str(method) && !strcmp(method->s, "textDocument/publishDiagnostics")) {
             const J *p = at(e, "params"), *v = at(p, "version"), *d = at(p, "diagnostics");
@@ -58,28 +152,27 @@ static char *until(Server *s, long long ticket, long long version, const char *u
 static int restores;
 static void session(const char *binary, const char *cwd, char **versions, char **seen, int *wrong, double *ms) {
     const char *name = strrchr(binary, '/') ? strrchr(binary, '/') + 1 : binary;
-    char *doc = at_path(cwd, "Branch.lean"), *uri = say("file://%s", doc), *log = say("%s/%s.log", cwd, name), *root = say("file://%s", cwd);
+    char *doc = at_path(cwd, "Branch.lean"), *uri = file_uri(doc), *log = say("%s/%s.log", cwd, name), *root = file_uri(cwd);
     spit_text(doc, versions[0]);
     Server s = start(binary, cwd, log); int unused;
-    send(&s, say("{\"jsonrpc\": \"2.0\", \"method\": \"initialize\", \"params\": {\"processId\": %d, \"rootUri\": \"%s\", \"capabilities\": {}}, \"id\": 0}", (int)getpid(), root));
+    send_msg(&s, say("{\"jsonrpc\": \"2.0\", \"method\": \"initialize\", \"params\": {\"processId\": %d, \"rootUri\": \"%s\", \"capabilities\": {}}, \"id\": 0}", (int)getpid(), root));
     until(&s, 0, 0, uri, &unused);
-    send(&s, "{\"jsonrpc\": \"2.0\", \"method\": \"initialized\", \"params\": {}}");
+    send_msg(&s, "{\"jsonrpc\": \"2.0\", \"method\": \"initialized\", \"params\": {}}");
     for (int v = 1; v <= VERSIONS; v++) {
         double began = now_ms(); Buf b = {0};
         if (v == 1) { addf(&b, "{\"jsonrpc\": \"2.0\", \"method\": \"textDocument/didOpen\", \"params\": {\"textDocument\": {\"uri\": \"%s\", \"version\": 1, \"languageId\": \"lean4\", \"text\": ", uri); json_string(&b, versions[0]); add(&b, "}}}"); }
         else { addf(&b, "{\"jsonrpc\": \"2.0\", \"method\": \"textDocument/didChange\", \"params\": {\"textDocument\": {\"uri\": \"%s\", \"version\": %d}, \"contentChanges\": [{\"text\": ", uri, v); json_string(&b, versions[v - 1]); add(&b, "}]}}"); }
-        send(&s, b.s);
-        send(&s, say("{\"jsonrpc\": \"2.0\", \"method\": \"textDocument/waitForDiagnostics\", \"params\": {\"uri\": \"%s\", \"version\": %d}, \"id\": %d}", uri, v, v));
+        send_msg(&s, b.s);
+        send_msg(&s, say("{\"jsonrpc\": \"2.0\", \"method\": \"textDocument/waitForDiagnostics\", \"params\": {\"uri\": \"%s\", \"version\": %d}, \"id\": %d}", uri, v, v));
         seen[v - 1] = until(&s, v, v, uri, &wrong[v - 1]);
         ms[v - 1] = now_ms() - began;
         if (!seen[v - 1]) die("editor: no versioned diagnostics at edit %d", v);
     }
-    send(&s, say("{\"jsonrpc\": \"2.0\", \"method\": \"textDocument/didClose\", \"params\": {\"textDocument\": {\"uri\": \"%s\"}}}", uri));
-    send(&s, say("{\"jsonrpc\": \"2.0\", \"method\": \"shutdown\", \"params\": {}, \"id\": %d}", VERSIONS + 1));
+    send_msg(&s, say("{\"jsonrpc\": \"2.0\", \"method\": \"textDocument/didClose\", \"params\": {\"textDocument\": {\"uri\": \"%s\"}}}", uri));
+    send_msg(&s, say("{\"jsonrpc\": \"2.0\", \"method\": \"shutdown\", \"params\": {}, \"id\": %d}", VERSIONS + 1));
     until(&s, VERSIONS + 1, 0, uri, &unused);
-    send(&s, "{\"jsonrpc\": \"2.0\", \"method\": \"exit\"}");
-    close(s.in); int st; while (waitpid(s.pid, &st, 0) < 0 && errno == EINTR) {}
-    close(s.out);
+    send_msg(&s, "{\"jsonrpc\": \"2.0\", \"method\": \"exit\"}");
+    stop_server(&s);
     char *said = slurp(log, NULL); restores = said ? (int)count(said, "glean editor restore") : 0;
     printf("%s ms [", name); for (int i = 0; i < VERSIONS; i++) printf("%s%.2f", i ? ", " : "", ms[i]);
     printf("] restores %d\n", restores); fflush(stdout);
@@ -87,8 +180,10 @@ static void session(const char *binary, const char *cwd, char **versions, char *
 
 int main(int argc, char **argv) {
     if (argc < 3) die("editor LEAN GLEAN [FILE]");
+#ifndef _WIN32
     signal(SIGALRM, late); alarm(120);
-    char *lean = real(argv[1]), *glean = real(argv[2]), *dir = tempdir(getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+#endif
+    char *lean = real(argv[1]), *glean = real(argv[2]), *dir = tempdir(tmp_root());
     Buf body = {0}; put(&body, "", 0);
     if (argc > 3) { char *given = slurp(argv[3], NULL); if (!given) die("editor: %s cannot be read", argv[3]); add(&body, starts(given, "import Std\n") ? given + 11 : given); }
     else for (int i = 0; i < 128; i++) addf(&body, "theorem t%d (n : Nat) : n + 0 = n := by simp\n", i);

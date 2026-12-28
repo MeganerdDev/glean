@@ -15,6 +15,7 @@ param(
     [ValidateSet("auto", "lean-clang", "mingw", "clang", "zig")]
     [string]$Compiler = "auto",
     [string]$ZigExe = "",
+    [switch]$WithTools,
     [switch]$RunLaws,
     [int]$Jobs = 0
 )
@@ -107,6 +108,21 @@ $global:LASTEXITCODE = 0
 & $gleanExe --glean-version
 if ($LASTEXITCODE -ne 0) { throw "glean.exe --glean-version failed (exit code $LASTEXITCODE)" }
 Write-Host "[glean] Native Win64 toolchain ready: $gleanExe" -ForegroundColor Green
+
+if ($WithTools) {
+    Write-Host "[glean] Building auxiliary Win64 tools (editor.exe, alone.exe, install.exe)..." -ForegroundColor Cyan
+    foreach ($toolName in @("editor", "alone", "install")) {
+        $tOut = ".build\tools\$toolName.exe"
+        $global:LASTEXITCODE = 0
+        if ($ccKind -eq "zig") {
+            & $ccExe cc -target x86_64-windows-gnu -std=c11 -O2 -Wall -Wextra -Werror "tools\$toolName.c" -o $tOut
+        } else {
+            & $ccExe -std=c11 -O2 -Wall -Wextra -Werror "tools\$toolName.c" -o $tOut
+        }
+        if ($LASTEXITCODE -ne 0) { throw "Failed to compile tools\$toolName.c (exit code $LASTEXITCODE)" }
+        Write-Host "  [OK] $tOut" -ForegroundColor Green
+    }
+}
 
 if ($RunLaws) {
     Write-Host "[glean] Running example law suite via $gleanExe --laws examples..." -ForegroundColor Cyan

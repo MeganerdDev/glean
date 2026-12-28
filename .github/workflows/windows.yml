@@ -1,0 +1,38 @@
+name: Windows Win64 Native Glean Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  win64-glean:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install elan and Lean 4.35.0
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri https://raw.githubusercontent.com/leanprover/elan/master/elan-init.ps1 -OutFile elan-init.ps1
+          .\elan-init.ps1 -y --default-toolchain leanprover/lean4:v4.35.0
+          "$env:USERPROFILE\.elan\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build native Win64 glean.exe + tools & verify example laws
+        shell: pwsh
+        run: |
+          .\build_windows.ps1 -Compiler lean-clang -WithTools -RunLaws
+
+      - name: Upload native Win64 glean toolchain
+        uses: actions/upload-artifact@v4
+        with:
+          name: glean-0.10.1-win64-x86_64
+          path: |
+            .build/toolchain/bin/glean.exe
+            .build/toolchain/bin/*.dll
+            .build/tools/editor.exe
+            .build/tools/alone.exe
+            .build/tools/install.exe

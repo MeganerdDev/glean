@@ -10,13 +10,19 @@ static size_t files; static long long bytes;
 static void carry(const char *from, const char *to) {
     char *is_ = real(from);
     unlink(to);
+#ifdef _WIN32
+    if (!CreateHardLinkA(to, is_, NULL)) copy_file(is_, to);
+#else
     if (link(is_, to)) copy_file(is_, to);
+#endif
     files++; bytes += size_of(to);
 }
 // what the checker reads of a checked library. the build tool's own modules, the editor's indexes and the archives stay behind
 static int read_by_glean(const char *name) { return ends(name, ".olean") || ends(name, ".olean.server") || ends(name, ".olean.private") || ends(name, ".ir") || ends(name, ".ir.sig"); }
 // the libraries the program was linked to, every one of them: on a mac that is the build tool's too
-static int shared(const char *name) { return starts(name, "lib") && strstr(name, "shared") && (ends(name, ".so") || ends(name, ".dylib")); }
+static int shared(const char *name) {
+    return (starts(name, "lib") && strstr(name, "shared") && (ends(name, ".so") || ends(name, ".dylib"))) || ends(name, ".dll");
+}
 static void carry_tree(const char *from, const char *to, int top) {
     mkdirs(to);
     List l = listdir(from);
@@ -34,9 +40,24 @@ static void no_link(const char *path) {
 
 int main(void) {
     char *root = real("."), *tool = at_path(root, ".build/toolchain"), *whole = at_path(root, ".build/glean");
-    if (!is_file(at_path(tool, "bin/glean"))) die("alone: build glean first");
+#ifdef _WIN32
+    const char *glean_rel = "bin/glean.exe";
+#else
+    const char *glean_rel = "bin/glean";
+#endif
+    if (!is_file(at_path(tool, glean_rel))) die("alone: build glean first");
     rmtree(whole); mkdirs(at_path(whole, "bin"));
-    carry(at_path(tool, "bin/glean"), at_path(whole, "bin/glean")); chmod(at_path(whole, "bin/glean"), 0755);
+    carry(at_path(tool, glean_rel), at_path(whole, glean_rel));
+#ifdef _WIN32
+    List bin_files = listdir(at_path(tool, "bin"));
+    for (size_t i = 0; i < bin_files.n; i++) {
+        if (ends(bin_files.v[i], ".dll")) {
+            carry(at_path(at_path(tool, "bin"), bin_files.v[i]), at_path(at_path(whole, "bin"), bin_files.v[i]));
+        }
+    }
+#else
+    chmod(at_path(whole, glean_rel), 0755);
+#endif
     carry_tree(at_path(tool, "lib/lean"), at_path(whole, "lib/lean"), 1);
     carry_tree(at_path(tool, "lib/glean"), at_path(whole, "lib/glean"), 0);
     carry(at_path(tool, "lib/glean/nest.h"), at_path(whole, "lib/glean/nest.h")); carry(at_path(tool, "lib/glean/glean_machine.inc"), at_path(whole, "lib/glean/glean_machine.inc"));
@@ -50,7 +71,7 @@ int main(void) {
         if (!ends(all.v[i], ".glean") || starts(all.v[i], "refused")) continue;
         char *file = at_path(at_path(root, "examples"), all.v[i]), *text = slurp(file, NULL);
         if (!text || !matches(goes, text)) continue;
-        Ran r = run(ARGV(at_path(there, "bin/glean"), "--run", file), (How){.cwd = away, .bare = 1});
+        Ran r = run(ARGV(at_path(there, glean_rel), "--run", file), (How){.cwd = away, .bare = 1});
         List said = lines(strip(r.out)); int back = !r.code && said.n >= 2 && starts(said.v[said.n - 1], "the machine: ");
         for (size_t k = 0; k + 1 < said.n; k++) back &= ends(said.v[k], ", returned");
         if (!back) { bad++; printf("%s did not go out and back alone\n%s%s", all.v[i], r.out, r.err); }
