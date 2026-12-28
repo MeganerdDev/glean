@@ -56,6 +56,7 @@ static const J *seal_of(const char *glean, const char *law, char **why) {
 
 // ---------------------------------------------------------------- async subprocess capture for inner parallelism
 
+#ifndef _WIN32
 typedef struct {
     pid_t pid;
     char *path;
@@ -121,6 +122,7 @@ static void finish_cmd(AsyncCmd *a) {
     }
     unlink(a->path);
 }
+#endif
 
 typedef struct {
     const char *folder;
@@ -139,6 +141,7 @@ typedef struct {
     Ran ran;
 } BuildRes;
 
+#ifndef _WIN32
 static void check_seal_result(const char *stem, int says_nested, int says_closed, Ran seal_ran) {
     char *why; const J *seal = parse_seal(seal_ran, &why);
     if (!seal) { told(0, say("%s: seal failed (%s)", stem, head(why, 80))); return; }
@@ -165,6 +168,7 @@ static void check_seal_result(const char *stem, int says_nested, int says_closed
     if (says_closed || is_closed)
         told(is_closed && none_foreign && registers->len > 0 && at(seal, "laws")->len > 0, say("%s: closed, %zu registers, %zu laws, nothing in it that glean did not print", stem, registers->len, at(seal, "laws")->len));
 }
+#endif
 
 static void check_one_law(const LawCtx *ctx, const char *fname, int parallel_inner, int *programs, int *home) {
     char *stem = keep(fname, strlen(fname) - 6), *law = at_path(ctx->folder, fname);
@@ -226,7 +230,11 @@ static void check_one_law(const LawCtx *ctx, const char *fname, int parallel_inn
             char *whole = say("%s/%s.c", ctx->out, stem); spit(whole, w.out, w.out_n);
             const char *build[3] = {"o3", "o0", "true"}; int same = 1; long long asked = -1;
             for (int k = 0; k < 3 && same; k++) {
+#ifdef _WIN32
+                char *exe = say("%s/%s-%s.exe", ctx->out, stem, build[k]);
+#else
                 char *exe = say("%s/%s-%s", ctx->out, stem, build[k]);
+#endif
                 Ran made = k == 2 ? run(ARGV((char *)ctx->cc, "-O2", "-DGLEAN_TRUE", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-sign-compare", "-I", (char *)ctx->beside, whole, "-o", exe, "-lm"), (How){0})
                                   : run(ARGV((char *)ctx->cc, k ? "-O0" : "-O3", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-sign-compare", "-I", (char *)ctx->beside, whole, "-o", exe, "-lm"), (How){0});
                 if (made.code) { told(0, say("%s: %s failed to compile", stem, build[k])); printf("%s%s\n", made.out, made.err); same = 0; break; }
@@ -267,6 +275,9 @@ static void check_one_law(const LawCtx *ctx, const char *fname, int parallel_inn
         return;
     }
 
+#ifdef _WIN32
+    (void)parallel_inner;
+#else
     // parallel inner phases: overlap --law, --run, --whole -> (o3 || o0 || true), and --seal
     char *source = slurp(law, NULL), *host = say("%s/%s.c", ctx->folder, stem);
     int says_nested = source && matches(ctx->nested, source);
@@ -302,7 +313,11 @@ static void check_one_law(const LawCtx *ctx, const char *fname, int parallel_inn
                 pid_t pid = fork();
                 if (pid < 0) die("fork: %s", strerror(errno));
                 if (!pid) {
-                    char *exe = say("%s/%s-%s", ctx->out, stem, build[k]);
+    #ifdef _WIN32
+                char *exe = say("%s/%s-%s.exe", ctx->out, stem, build[k]);
+#else
+                char *exe = say("%s/%s-%s", ctx->out, stem, build[k]);
+#endif
                     Ran made = k == 2 ? run(ARGV((char *)ctx->cc, "-O2", "-DGLEAN_TRUE", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-sign-compare", "-I", (char *)ctx->beside, whole, "-o", exe, "-lm"), (How){0})
                                       : run(ARGV((char *)ctx->cc, k ? "-O0" : "-O3", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-sign-compare", "-I", (char *)ctx->beside, whole, "-o", exe, "-lm"), (How){0});
                     write_ran_file(mp[k], made, 0.0);
@@ -359,8 +374,10 @@ static void check_one_law(const LawCtx *ctx, const char *fname, int parallel_inn
         (*home)++;
     }
     check_seal_result(stem, says_nested, says_closed, a_seal.r);
+#endif
 }
 
+#ifndef _WIN32
 typedef struct {
     size_t idx;
     long long weight;
@@ -391,12 +408,18 @@ static int by_weight_desc(const void *a, const void *b) {
     if (x->weight != y->weight) return x->weight > y->weight ? -1 : 1;
     return x->idx < y->idx ? -1 : x->idx > y->idx ? 1 : 0;
 }
+#endif
 
 int main(int argc, char **argv) {
     if (argc < 2) die("law FOLDER [NAME...]");
     bad = 0; good = 0;
     char *root = real("."), *folder = real(argv[1]), *out = at_path(root, ".build/law");
+#ifdef _WIN32
+    const char *glean = getenv("GLEAN") ? getenv("GLEAN") : at_path(root, ".build/toolchain/bin/glean.exe");
+    const char *cc = getenv("CC") ? getenv("CC") : "clang";
+#else
     const char *glean = getenv("GLEAN") ? getenv("GLEAN") : at_path(root, ".build/toolchain/bin/glean"), *cc = getenv("CC") ? getenv("CC") : "cc";
+#endif
     const char *shown = strrchr(folder, '/') ? strrchr(folder, '/') + 1 : folder;
     mkdirs(out);
     Re *nested = own("^world\\s+\\w+\\s+nested\\s+where\\b", 1), *closed = own("^world\\s+\\w+\\s+closed\\s+where\\b", 1), *goes = own("^journey\\s+\\w+", 1);
@@ -415,6 +438,9 @@ int main(int argc, char **argv) {
         push(&selected, laws.v[f]);
     }
     LawCtx ctx = { folder, out, glean, cc, beside, nested, closed, goes };
+#ifdef _WIN32
+    for (size_t f = 0; f < selected.n; f++) check_one_law(&ctx, selected.v[f], 0, &programs, &home);
+#else
     int jobs = default_jobs("GLEAN_LAW_JOBS", 12);
     if (jobs <= 1) {
         for (size_t f = 0; f < selected.n; f++) check_one_law(&ctx, selected.v[f], 0, &programs, &home);
@@ -499,6 +525,7 @@ int main(int argc, char **argv) {
         fflush(stdout);
         free(order); free(pids); free(failed); free(out_files); free(meta_files);
     }
+#endif
     for (int k = 0; k < names; k++) if (!hits[k]) told(0, say("no law matching filter %s in %s", argv[k + 2], shown));
     if (!matched || (!good && !bad)) told(0, say("no law checks executed in %s", shown));
     if (programs && programs == home && !bad) printf("machine: %d %s out and back on one page of 4096 bytes and one bank, each returned\n", programs, programs == 1 ? "program" : "programs");

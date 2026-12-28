@@ -8,7 +8,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <fcntl.h>
+#include <io.h>
+#include <process.h>
+#include <sys/stat.h>
+#else
 #include <unistd.h>
+#endif
 extern int lean_main(int, char **);
 extern int glean_main(int, char **);
 extern int glean_laws(int, char **);     // tools/law.c: every program of a folder through its phases
@@ -16,7 +27,40 @@ extern int glean_graph(int, char **);    // tools/graph.c: what a graph has done
 extern int glean_goes(const char *, int, char **);     // src/machine.c: the journeys of a program, out and back on the page and the bank
 
 static char *self_buf;
-#ifdef __APPLE__
+#ifdef _WIN32
+static const char *self(void) {
+    if (!self_buf) self_buf = malloc(4096);
+    if (!self_buf) return NULL;
+    DWORD n = GetModuleFileNameA(NULL, self_buf, 4095);
+    if (n == 0 || n >= 4095) return NULL;
+    self_buf[n] = 0;
+    for (DWORD i = 0; i < n; i++) if (self_buf[i] == '\\') self_buf[i] = '/';
+    return self_buf;
+}
+static void set_env_var(const char *k, const char *v, int overwrite) {
+    if (!overwrite && GetEnvironmentVariableA(k, NULL, 0) > 0) return;
+    _putenv_s(k, v ? v : "");
+}
+static int mktemp_fd(char *buf, size_t cap, const char *prefix) {
+    static unsigned seq = 0;
+    char dir[MAX_PATH];
+    DWORD n = GetTempPathA(MAX_PATH, dir);
+    if (n == 0 || n >= MAX_PATH) { dir[0] = '.'; dir[1] = 0; }
+    while (n > 1 && (dir[n - 1] == '\\' || dir[n - 1] == '/')) dir[--n] = 0;
+    for (unsigned i = 0; i < 4096; i++) {
+        snprintf(buf, cap, "%s/%s-%d-%u-%u", dir, prefix, _getpid(), ++seq, (unsigned)GetTickCount());
+        int fd = _open(buf, _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY, _S_IREAD | _S_IWRITE);
+        if (fd >= 0) return fd;
+    }
+    return -1;
+}
+#define glean_unlink _unlink
+#define glean_close  _close
+#define glean_write  _write
+#define glean_dup2   _dup2
+#define glean_lseek  _lseek
+#define glean_fileno _fileno
+#elif defined(__APPLE__)
 #include <mach-o/dyld.h>
 static const char *self(void) {
     if (!self_buf) self_buf = malloc(4096);
@@ -27,6 +71,18 @@ static const char *self(void) {
     free(p);
     return res;
 }
+static void set_env_var(const char *k, const char *v, int overwrite) { setenv(k, v, overwrite); }
+static int mktemp_fd(char *buf, size_t cap, const char *prefix) {
+    const char *tmp = getenv("TMPDIR");
+    snprintf(buf, cap, "%s/%s-XXXXXX", tmp && *tmp ? tmp : "/tmp", prefix);
+    return mkstemp(buf);
+}
+#define glean_unlink unlink
+#define glean_close  close
+#define glean_write  write
+#define glean_dup2   dup2
+#define glean_lseek  lseek
+#define glean_fileno fileno
 #else
 static const char *self(void) {
     if (!self_buf) self_buf = malloc(4096);
@@ -36,14 +92,28 @@ static const char *self(void) {
     self_buf[n] = 0;
     return self_buf;
 }
+static void set_env_var(const char *k, const char *v, int overwrite) { setenv(k, v, overwrite); }
+static int mktemp_fd(char *buf, size_t cap, const char *prefix) {
+    const char *tmp = getenv("TMPDIR");
+    snprintf(buf, cap, "%s/%s-XXXXXX", tmp && *tmp ? tmp : "/tmp", prefix);
+    return mkstemp(buf);
+}
+#define glean_unlink unlink
+#define glean_close  close
+#define glean_write  write
+#define glean_dup2   dup2
+#define glean_lseek  lseek
+#define glean_fileno fileno
 #endif
 
 static const char SETUP[] = "{\"name\": \"program\", \"isModule\": false, \"imports\": [{\"module\": \"glean.speak\", \"importAll\": false, \"isExported\": true, \"isMeta\": false}], "
                             "\"importArts\": {}, \"dynlibs\": [], \"plugins\": [], \"options\": {}}\n";
 static char *setup_file;
 static char *said_file;
-static void forget(void) { if (setup_file && *setup_file) { unlink(setup_file); *setup_file = 0; } }
-static void unsaid(void) { if (said_file && *said_file) { unlink(said_file); *said_file = 0; } }
+static char *stdin_file;
+static void forget(void) { if (setup_file && *setup_file) { glean_unlink(setup_file); *setup_file = 0; } }
+static void unsaid(void) { if (said_file && *said_file) { glean_unlink(said_file); *said_file = 0; } }
+static void unstdin(void) { if (stdin_file && *stdin_file) { glean_unlink(stdin_file); *stdin_file = 0; } }
 static int is_glean(const char *p) { size_t n = strlen(p); return n > 6 && !strcmp(p + n - 6, ".glean"); }
 static int named(unsigned char c) { return isalnum(c) || c == '_' || c == '\'' || c >= 0x80; }
 
@@ -136,16 +206,16 @@ static int program(int argc, char **argv, int file) {
     int law = !strcmp(argv[1], "--law"), law_cuda = !strcmp(argv[1], "--law-cuda"), seal = !strcmp(argv[1], "--seal"),
         go = !strcmp(argv[1], "--run"), whole = !strcmp(argv[1], "--whole"), journey_aot = !strcmp(argv[1], "--journey-aot");
     int emit = law || law_cuda || seal || go || whole || journey_aot;
-    if (law_cuda) setenv("GLEAN_CUDA", "1", 1);
+    if (law_cuda) set_env_var("GLEAN_CUDA", "1", 1);
     int opt_end = emit ? 2 : 1;
     if (law || law_cuda || seal || whole || journey_aot) {
         while (opt_end < file) {
-            if (!strcmp(argv[opt_end], "--opt")) { setenv("GLEAN_OPT", "1", 1); opt_end += 1; }
+            if (!strcmp(argv[opt_end], "--opt")) { set_env_var("GLEAN_OPT", "1", 1); opt_end += 1; }
             else if (!strcmp(argv[opt_end], "--journey-aot")) { journey_aot = 1; opt_end += 1; }
-            else if (!strcmp(argv[opt_end], "--cuda-occ")) { setenv("GLEAN_CUDA_OCC", "1", 1); opt_end += 1; }
-            else if (!strcmp(argv[opt_end], "--seal-out") && opt_end + 1 < file) { setenv("GLEAN_SEAL_OUT", argv[opt_end + 1], 1); opt_end += 2; }
-            else if (!strcmp(argv[opt_end], "--opt-vault") && opt_end + 1 < file) { setenv("GLEAN_OPT", "1", 1); setenv("GLEAN_OPT_VAULT", argv[opt_end + 1], 1); opt_end += 2; }
-            else if (!strcmp(argv[opt_end], "--export-ir") && opt_end + 1 < file) { setenv("GLEAN_EXPORT_IR", argv[opt_end + 1], 1); opt_end += 2; }
+            else if (!strcmp(argv[opt_end], "--cuda-occ")) { set_env_var("GLEAN_CUDA_OCC", "1", 1); opt_end += 1; }
+            else if (!strcmp(argv[opt_end], "--seal-out") && opt_end + 1 < file) { set_env_var("GLEAN_SEAL_OUT", argv[opt_end + 1], 1); opt_end += 2; }
+            else if (!strcmp(argv[opt_end], "--opt-vault") && opt_end + 1 < file) { set_env_var("GLEAN_OPT", "1", 1); set_env_var("GLEAN_OPT_VAULT", argv[opt_end + 1], 1); opt_end += 2; }
+            else if (!strcmp(argv[opt_end], "--export-ir") && opt_end + 1 < file) { set_env_var("GLEAN_EXPORT_IR", argv[opt_end + 1], 1); opt_end += 2; }
             else break;
         }
     }
@@ -162,24 +232,45 @@ static int program(int argc, char **argv, int file) {
         if (text.n && text.s[text.n - 1] != '\n') put(&text, "\n", 1);
         put(&text, last, strlen(last)); put(&text, "\n", 1);
         free(last);
-        if (seal) setenv("GLEAN_SEAL", "1", 1);
+        if (seal) set_env_var("GLEAN_SEAL", "1", 1);
     }
-    FILE *in = tmpfile(); const char *tmp = getenv("TMPDIR");
     if (go) {                               // what was checked is handed to the machine in a file of its own
         if (!said_file) said_file = malloc(4096);
         if (!said_file) return 1;
-        snprintf(said_file, 4096, "%s/glean-said-XXXXXX", tmp && *tmp ? tmp : "/tmp");
-        int out = mkstemp(said_file); if (out < 0) { fprintf(stderr, "glean: no room to work in\n"); return 1; }
-        close(out); atexit(unsaid); setenv("GLEAN_SAID", said_file, 1);
+        int out = mktemp_fd(said_file, 4096, "glean-said");
+        if (out < 0) { fprintf(stderr, "glean: no room to work in\n"); return 1; }
+        glean_close(out); atexit(unsaid); set_env_var("GLEAN_SAID", said_file, 1);
     }
     if (!setup_file) setup_file = malloc(4096);
     if (!setup_file) return 1;
-    snprintf(setup_file, 4096, "%s/glean-setup-XXXXXX", tmp && *tmp ? tmp : "/tmp");
-    int fd = mkstemp(setup_file);
-    if (!in || fd < 0 || fwrite(text.s, 1, text.n, in) != text.n || fflush(in) || write(fd, SETUP, sizeof SETUP - 1) != (ssize_t)(sizeof SETUP - 1)) { fprintf(stderr, "glean: no room to work in\n"); return 1; }
-    free(text.s); close(fd); atexit(forget);
-    rewind(in); if (dup2(fileno(in), 0) < 0) return 1;
-    lseek(0, 0, SEEK_SET);
+    int fd = mktemp_fd(setup_file, 4096, "glean-setup");
+#ifdef _WIN32
+    if (!stdin_file) stdin_file = malloc(4096);
+    if (!stdin_file) return 1;
+    int in_fd = mktemp_fd(stdin_file, 4096, "glean-stdin");
+    size_t wrote_in = 0;
+    while (in_fd >= 0 && wrote_in < text.n) {
+        unsigned chunk = (text.n - wrote_in) > 65536u ? 65536u : (unsigned)(text.n - wrote_in);
+        int w = glean_write(in_fd, text.s + wrote_in, chunk);
+        if (w <= 0) break;
+        wrote_in += (size_t)w;
+    }
+    int ok_io = (in_fd >= 0 && fd >= 0 && wrote_in == text.n &&
+                 glean_write(fd, SETUP, (unsigned)(sizeof SETUP - 1)) == (int)(sizeof SETUP - 1));
+    if (!ok_io) { fprintf(stderr, "glean: no room to work in\n"); return 1; }
+    free(text.s); glean_close(fd); atexit(forget); atexit(unstdin);
+    if (glean_lseek(in_fd, 0, SEEK_SET) < 0 || glean_dup2(in_fd, 0) < 0) return 1;
+    glean_close(in_fd);
+#else
+    FILE *in = tmpfile();
+    if (!in || fd < 0 || fwrite(text.s, 1, text.n, in) != text.n || fflush(in) ||
+        glean_write(fd, SETUP, sizeof SETUP - 1) != (ssize_t)(sizeof SETUP - 1)) {
+        fprintf(stderr, "glean: no room to work in\n"); return 1;
+    }
+    free(text.s); glean_close(fd); atexit(forget);
+    rewind(in); if (glean_dup2(glean_fileno(in), 0) < 0) return 1;
+    glean_lseek(0, 0, SEEK_SET);
+#endif
     char **own = calloc((size_t)argc + 6, sizeof *own);
     char *setup = malloc(4200);
     int n = 0;
@@ -191,6 +282,7 @@ static int program(int argc, char **argv, int file) {
     else for (int i = (law || law_cuda || seal || whole || journey_aot) ? opt_end : 1; i < argc; i++) own[n++] = argv[i];
     int code = lean_main(n, own);
     forget();
+    unstdin();
     free(own); free(setup);
     fflush(stdout);
     if (go && !code) code = glean_goes(said_file, argc - file - 1, argv + file + 1);
@@ -212,7 +304,7 @@ int main(int argc, char **argv) {
         return glean_main(argc, argv);
     if (argc > 1 && (!strcmp(argv[1], "--laws") || !strcmp(argv[1], "--graph"))) {
         // the suite and the graph are glean's own, and the glean they ask is this one unless another is named
-        if (self()) setenv("GLEAN", self(), 0);
+        if (self()) set_env_var("GLEAN", self(), 0);
         return argv[1][2] == 'l' ? glean_laws(argc - 1, argv + 1) : glean_graph(argc - 1, argv + 1);
     }
     for (int i = 1; i < argc; i++) {
@@ -223,26 +315,26 @@ int main(int argc, char **argv) {
         // A law is checked like any other file. What it then prints is its c, out and back, or its seal: what it is made of.
         int start = 2;
         if (!strcmp(argv[1], "--seal")) {
-            setenv("GLEAN_SEAL", "1", 1);
+            set_env_var("GLEAN_SEAL", "1", 1);
         } else if (!strcmp(argv[1], "--law-cuda")) {
-            setenv("GLEAN_CUDA", "1", 1);
+            set_env_var("GLEAN_CUDA", "1", 1);
         }
         while (start < argc) {
             if (!strcmp(argv[start], "--opt")) {
-                setenv("GLEAN_OPT", "1", 1);
+                set_env_var("GLEAN_OPT", "1", 1);
                 start += 1;
             } else if (!strcmp(argv[start], "--cuda-occ")) {
-                setenv("GLEAN_CUDA_OCC", "1", 1);
+                set_env_var("GLEAN_CUDA_OCC", "1", 1);
                 start += 1;
             } else if (!strcmp(argv[start], "--seal-out") && start + 1 < argc) {
-                setenv("GLEAN_SEAL_OUT", argv[start + 1], 1);
+                set_env_var("GLEAN_SEAL_OUT", argv[start + 1], 1);
                 start += 2;
             } else if (!strcmp(argv[start], "--opt-vault") && start + 1 < argc) {
-                setenv("GLEAN_OPT", "1", 1);
-                setenv("GLEAN_OPT_VAULT", argv[start + 1], 1);
+                set_env_var("GLEAN_OPT", "1", 1);
+                set_env_var("GLEAN_OPT_VAULT", argv[start + 1], 1);
                 start += 2;
             } else if (!strcmp(argv[start], "--export-ir") && start + 1 < argc) {
-                setenv("GLEAN_EXPORT_IR", argv[start + 1], 1);
+                set_env_var("GLEAN_EXPORT_IR", argv[start + 1], 1);
                 start += 2;
             } else {
                 break;

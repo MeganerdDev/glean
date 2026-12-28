@@ -13,23 +13,51 @@
 #define _DARWIN_C_SOURCE
 #endif
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <fnmatch.h>
 #include <limits.h>
-#include <poll.h>
-#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <time.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <direct.h>
+#include <io.h>
+#include <process.h>
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+#ifndef unlink
+#define unlink _unlink
+#endif
+#ifndef rmdir
+#define rmdir _rmdir
+#endif
+#ifndef getpid
+#define getpid _getpid
+#endif
+#ifndef strcasecmp
+#define strcasecmp _stricmp
+#endif
+#ifndef strncasecmp
+#define strncasecmp _strnicmp
+#endif
+#else
+#include <dirent.h>
+#include <fnmatch.h>
+#include <poll.h>
+#include <signal.h>
+#include <strings.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #define TOOL static __attribute__((unused))
 #define ARGV(...) ((char *[]){__VA_ARGS__, NULL})
@@ -116,7 +144,16 @@ TOOL double median(const double *v, size_t n) { double *c = need(n * sizeof *c);
 // a number as it is written down: to so many places, the noughts at its end left off but for one
 TOOL char *number(double x, int places) { char *s = say("%.*f", places, x); size_t n = strlen(s); while (n > 1 && s[n - 1] == '0' && s[n - 2] != '.') s[--n] = 0; return s; }
 TOOL void numbers(Buf *b, const double *v, size_t n, int places) { add(b, "["); for (size_t i = 0; i < n; i++) { if (i) add(b, ", "); add(b, number(v[i], places)); } add(b, "]"); }
+#ifdef _WIN32
+TOOL double now_ms(void) {
+    LARGE_INTEGER freq, ctr;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&ctr);
+    return (double)ctr.QuadPart * 1e3 / (double)freq.QuadPart;
+}
+#else
 TOOL double now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6; }
+#endif
 
 // ---------------------------------------------------------------- files
 
@@ -136,8 +173,29 @@ TOOL void spit_text(const char *path, const char *text) { spit(path, text, strle
 TOOL void spit_atomic(const char *path, const void *data, size_t n) {
     char *tmp = say("%s.tmp.%ld", path, (long)getpid());
     spit(tmp, data, n);
+#ifdef _WIN32
+    if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        unlink(tmp);
+        die("%s cannot be replaced (win32 err %lu)", path, (unsigned long)GetLastError());
+    }
+#else
     if (rename(tmp, path)) { unlink(tmp); die("%s cannot be replaced: %s", path, strerror(errno)); }
+#endif
     free(tmp);
+}
+TOOL void tool_setenv(const char *k, const char *v) {
+#ifdef _WIN32
+    _putenv_s(k, v ? v : "");
+#else
+    setenv(k, v ? v : "", 1);
+#endif
+}
+TOOL void tool_unsetenv(const char *k) {
+#ifdef _WIN32
+    _putenv_s(k, "");
+#else
+    unsetenv(k);
+#endif
 }
 TOOL int default_jobs(const char *env_name, int max_default) {
     const char *v = env_name ? getenv(env_name) : NULL;
@@ -145,7 +203,13 @@ TOOL int default_jobs(const char *env_name, int max_default) {
         char *end = NULL; long n = strtol(v, &end, 10);
         if (end && !*end && n >= 1) return n > 64 ? 64 : (int)n;
     }
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    long n = (long)si.dwNumberOfProcessors;
+#else
     long n = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
     if (n < 1) n = 1;
     if (max_default > 0 && n > max_default) n = max_default;
     return (int)n;
@@ -156,23 +220,181 @@ TOOL char *find_ccache(void) {
     const char *path = getenv("PATH");
     if (path && *path) {
         char *p = copy_of(path);
+#ifdef _WIN32
+        for (char *dir = strtok(p, ";"); dir; dir = strtok(NULL, ";")) {
+            if (!*dir) continue;
+            char *cand = say("%s/ccache.exe", dir);
+            if (_access(cand, 0) == 0) { free(p); return cand; }
+            free(cand);
+        }
+#else
         for (char *dir = strtok(p, ":"); dir; dir = strtok(NULL, ":")) {
             if (!*dir) continue;
             char *cand = say("%s/ccache", dir);
             if (!access(cand, X_OK)) { free(p); return cand; }
             free(cand);
         }
+#endif
         free(p);
     }
+#ifndef _WIN32
     if (!access("/usr/bin/ccache", X_OK)) return copy_of("/usr/bin/ccache");
+#endif
     return NULL;
 }
+#ifdef _WIN32
+TOOL int is_file(const char *p) { DWORD a = GetFileAttributesA(p); return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY); }
+TOOL int is_dir(const char *p) { DWORD a = GetFileAttributesA(p); return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0; }
+TOOL int is_link(const char *p) { DWORD a = GetFileAttributesA(p); return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT) != 0; }
+TOOL int is_there(const char *p) { return GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES; }
+TOOL long long size_of(const char *p) { struct __stat64 st; return _stat64(p, &st) ? -1 : (long long)st.st_size; }
+TOOL char *at_path(const char *a, const char *b) { return say("%s/%s", a, b); }
+TOOL char *tool_realpath_opt(const char *p) {
+    char *r = _fullpath(NULL, p, 0);
+    if (!r) return NULL;
+    for (char *q = r; *q; q++) if (*q == '\\') *q = '/';
+    size_t n = strlen(r);
+    while (n > 1 && r[n - 1] == '/' && !(n == 3 && r[1] == ':')) r[--n] = 0;
+    if (!is_there(r)) { free(r); return NULL; }
+    return r;
+}
+TOOL char *real(const char *p) {
+    char *r = tool_realpath_opt(p);
+    if (!r) die("%s: path not found", p);
+    return r;
+}
+TOOL void mkdirs(const char *path) {
+    char *p = copy_of(path);
+    for (char *q = p; *q; q++) if (*q == '\\') *q = '/';
+    char *start = p;
+    if (start[0] && start[1] == ':') start += 2;
+    if (*start == '/') start++;
+    for (char *q = start; ; q++) {
+        if (*q == '/' || !*q) {
+            char c = *q; *q = 0;
+            if (*p && _mkdir(p) && errno != EEXIST) die("%s: %s", p, strerror(errno));
+            *q = c;
+            if (!c) break;
+        }
+    }
+    free(p);
+}
+TOOL List listdir(const char *path) {
+    List l = {0};
+    char *pat = say("%s/*", path);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    free(pat);
+    if (h == INVALID_HANDLE_VALUE) return l;
+    do {
+        if (strcmp(fd.cFileName, ".") && strcmp(fd.cFileName, "..")) push(&l, copy_of(fd.cFileName));
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    sort(&l);
+    return l;
+}
+TOOL void rmtree(const char *path) {
+    DWORD a = GetFileAttributesA(path);
+    if (a == INVALID_FILE_ATTRIBUTES) return;
+    if ((a & FILE_ATTRIBUTE_DIRECTORY) && !(a & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        List l = listdir(path);
+        for (size_t i = 0; i < l.n; i++) rmtree(at_path(path, l.v[i]));
+        _rmdir(path);
+    } else if (a & FILE_ATTRIBUTE_DIRECTORY) {
+        RemoveDirectoryA(path);
+    } else {
+        SetFileAttributesA(path, FILE_ATTRIBUTE_NORMAL);
+        _unlink(path);
+    }
+}
+TOOL char *tempdir(const char *under) {
+    static unsigned seq = 0;
+    for (unsigned i = 0; i < 4096; i++) {
+        char *t = say("%s/tmp_%d_%u_%u", under, _getpid(), ++seq, (unsigned)GetTickCount());
+        if (CreateDirectoryA(t, NULL)) return real(t);
+        free(t);
+    }
+    die("%s: could not create temp dir", under);
+    return NULL;
+}
+TOOL void copy_file(const char *src, const char *dst) {
+    size_t n; char *data = slurp(src, &n); if (!data) die("%s cannot be read", src);
+    spit(dst, data, n); free(data);
+}
+TOOL void copy_tree(const char *src, const char *dst) {
+    if (is_dir(src)) {
+        mkdirs(dst);
+        List l = listdir(src);
+        for (size_t i = 0; i < l.n; i++) copy_tree(at_path(src, l.v[i]), at_path(dst, l.v[i]));
+    } else {
+        copy_file(src, dst);
+    }
+}
+TOOL void relink(const char *target, const char *path) {
+    if (is_there(path)) rmtree(path);
+    int dir = is_dir(target);
+    char *t_win = copy_of(target), *p_win = copy_of(path);
+    for (char *q = t_win; *q; q++) if (*q == '/') *q = '\\';
+    for (char *q = p_win; *q; q++) if (*q == '/') *q = '\\';
+    DWORD flags = (dir ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0) | 0x2u /* SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE */;
+    if (!CreateSymbolicLinkA(p_win, t_win, flags)) {
+        if (dir) copy_tree(target, path);
+        else copy_file(target, path);
+    }
+    free(t_win); free(p_win);
+}
+TOOL void relink_if_needed(const char *target, const char *path) {
+    if (is_dir(target) && is_dir(path)) return;
+    if (is_file(target) && is_file(path) && size_of(target) == size_of(path)) return;
+    relink(target, path);
+}
+static int tool_fnmatch(const char *pat, const char *str) {
+    while (*pat) {
+        if (*pat == '*') {
+            while (*pat == '*') pat++;
+            if (!*pat) return 0;
+            while (*str) {
+                if (!tool_fnmatch(pat, str)) return 0;
+                str++;
+            }
+            return 1;
+        }
+        if (!*str) return 1;
+        if (*pat == '?') { pat++; str++; continue; }
+        if (*pat == '[') {
+            pat++;
+            int neg = (*pat == '!' || *pat == '^');
+            if (neg) pat++;
+            int hit = 0;
+            unsigned char sc = (unsigned char)*str;
+            while (*pat && *pat != ']') {
+                unsigned char a = (unsigned char)*pat++;
+                if (*pat == '-' && pat[1] && pat[1] != ']') {
+                    unsigned char b = (unsigned char)pat[1];
+                    pat += 2;
+                    if (sc >= a && sc <= b) hit = 1;
+                } else if (sc == a) {
+                    hit = 1;
+                }
+            }
+            if (*pat == ']') pat++;
+            if (hit == neg) return 1;
+            str++;
+            continue;
+        }
+        if (*pat != *str) return 1;
+        pat++; str++;
+    }
+    return *str != 0;
+}
+#else
 TOOL int is_file(const char *p) { struct stat st; return !stat(p, &st) && S_ISREG(st.st_mode); }
 TOOL int is_dir(const char *p) { struct stat st; return !stat(p, &st) && S_ISDIR(st.st_mode); }
 TOOL int is_link(const char *p) { struct stat st; return !lstat(p, &st) && S_ISLNK(st.st_mode); }
 TOOL int is_there(const char *p) { struct stat st; return !lstat(p, &st); }
 TOOL long long size_of(const char *p) { struct stat st; return stat(p, &st) ? -1 : (long long)st.st_size; }
 TOOL char *at_path(const char *a, const char *b) { return say("%s/%s", a, b); }
+TOOL char *tool_realpath_opt(const char *p) { return realpath(p, NULL); }
 TOOL char *real(const char *p) { char *r = realpath(p, NULL); if (!r) die("%s: %s", p, strerror(errno)); return r; }
 TOOL void mkdirs(const char *path) {
     char *p = copy_of(path);
@@ -218,6 +440,8 @@ TOOL void copy_tree(const char *src, const char *dst) {
     else if (S_ISDIR(st.st_mode)) { mkdirs(dst); List l = listdir(src); for (size_t i = 0; i < l.n; i++) copy_tree(at_path(src, l.v[i]), at_path(dst, l.v[i])); }
     else copy_file(src, dst);
 }
+static int tool_fnmatch(const char *pat, const char *str) { return fnmatch(pat, str, 0); }
+#endif
 
 // the files a pattern finds under a root: * ? [] within a name, and ** for any folders between. a name that begins with a dot is found only by a pattern that does
 static void found_all(const char *dir, const char *shown, List *out) {      // everything under a folder, names that begin with a dot left out
@@ -251,7 +475,7 @@ static void found_in(const char *dir, const char *shown, char **part, size_t par
     List l = listdir(dir);
     for (size_t i = 0; i < l.n; i++) {
         if (l.v[i][0] == '.' && p[0] != '.') continue;
-        if (fnmatch(p, l.v[i], 0)) continue;
+        if (tool_fnmatch(p, l.v[i])) continue;
         char *full = at_path(dir, l.v[i]), *rel = *shown ? at_path(shown, l.v[i]) : copy_of(l.v[i]);
         if (last) push(out, rel); else if (is_dir(full)) found_in(full, rel, part + 1, parts - 1, out);
     }
@@ -274,6 +498,167 @@ typedef struct { int code; char *out; size_t out_n; char *err; size_t err_n; } R
 // where it runs, what it is handed, what its world is given ("K=V") or loses ("K"), how long it may take, whether both its voices are one,
 // and whether it is given no world at all
 typedef struct { const char *cwd; const char *input; size_t input_n; const char **env; int seconds; int merged; int bare; } How;
+#ifdef _WIN32
+typedef struct { HANDLE h; Buf *b; } WinDrainArg;
+static DWORD WINAPI win_drain_pipe(LPVOID vp) {
+    WinDrainArg *a = (WinDrainArg *)vp;
+    char part[65536];
+    DWORD got = 0;
+    while (ReadFile(a->h, part, (DWORD)sizeof part, &got, NULL) && got > 0) {
+        put(a->b, part, (size_t)got);
+    }
+    CloseHandle(a->h);
+    return 0;
+}
+typedef struct { HANDLE h; const char *data; size_t len; } WinFeedArg;
+static DWORD WINAPI win_feed_pipe(LPVOID vp) {
+    WinFeedArg *a = (WinFeedArg *)vp;
+    size_t sent = 0;
+    while (sent < a->len) {
+        DWORD chunk = (a->len - sent) > 65536u ? 65536u : (DWORD)(a->len - sent);
+        DWORD wrote = 0;
+        if (!WriteFile(a->h, a->data + sent, chunk, &wrote, NULL) || wrote == 0) break;
+        sent += (size_t)wrote;
+    }
+    CloseHandle(a->h);
+    return 0;
+}
+static void win_quote_arg(Buf *b, const char *s) {
+    int need_q = (!*s);
+    for (const char *p = s; *p && !need_q; p++) {
+        if (*p == ' ' || *p == '\t' || *p == '"') need_q = 1;
+    }
+    if (!need_q) { add(b, s); return; }
+    put(b, "\"", 1);
+    size_t bs = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p == '\\') { bs++; }
+        else if (*p == '"') {
+            for (size_t k = 0; k < bs * 2 + 1; k++) put(b, "\\", 1);
+            put(b, "\"", 1);
+            bs = 0;
+        } else {
+            for (size_t k = 0; k < bs; k++) put(b, "\\", 1);
+            bs = 0;
+            put(b, p, 1);
+        }
+    }
+    for (size_t k = 0; k < bs * 2; k++) put(b, "\\", 1);
+    put(b, "\"", 1);
+}
+static int win_env_cmp(const void *a, const void *b) {
+    return _stricmp(*(char *const *)a, *(char *const *)b);
+}
+static char *win_build_env_block(How how) {
+    if (!how.bare && (!how.env || !how.env[0])) return NULL;
+    List kv = {0};
+    if (!how.bare) {
+        LPCH block = GetEnvironmentStringsA();
+        if (block) {
+            for (const char *p = block; *p; p += strlen(p) + 1) {
+                if (*p != '=') push(&kv, copy_of(p));
+            }
+            FreeEnvironmentStringsA(block);
+        }
+    }
+    for (const char **e = how.env; e && *e; e++) {
+        const char *eq = strchr(*e, '=');
+        size_t klen = eq ? (size_t)(eq - *e) : strlen(*e);
+        size_t found_idx = kv.n;
+        for (size_t i = 0; i < kv.n; i++) {
+            const char *keq = strchr(kv.v[i], '=');
+            size_t ilen = keq ? (size_t)(keq - kv.v[i]) : strlen(kv.v[i]);
+            if (ilen == klen && _strnicmp(kv.v[i], *e, klen) == 0) { found_idx = i; break; }
+        }
+        if (eq) {
+            if (found_idx < kv.n) { free(kv.v[found_idx]); kv.v[found_idx] = copy_of(*e); }
+            else push(&kv, copy_of(*e));
+        } else if (found_idx < kv.n) {
+            free(kv.v[found_idx]);
+            kv.v[found_idx] = kv.v[--kv.n];
+        }
+    }
+    if (kv.n > 1) qsort(kv.v, kv.n, sizeof *kv.v, win_env_cmp);
+    Buf out = {0};
+    for (size_t i = 0; i < kv.n; i++) {
+        put(&out, kv.v[i], strlen(kv.v[i]) + 1);
+        free(kv.v[i]);
+    }
+    free(kv.v);
+    put(&out, "\0", 1);
+    return out.s;
+}
+TOOL Ran run(char *const argv[], How how) {
+    if (how.input && !how.input_n) how.input_n = strlen(how.input);
+    SECURITY_ATTRIBUTES sa = { sizeof(SECURITY_ATTRIBUTES), NULL, TRUE };
+    HANDLE out_r = NULL, out_w = NULL, err_r = NULL, err_w = NULL, in_r = NULL, in_w = NULL;
+    if (!CreatePipe(&out_r, &out_w, &sa, 0)) die("CreatePipe(out): %lu", (unsigned long)GetLastError());
+    SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+    if (!how.merged) {
+        if (!CreatePipe(&err_r, &err_w, &sa, 0)) die("CreatePipe(err): %lu", (unsigned long)GetLastError());
+        SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0);
+    }
+    if (how.input) {
+        if (!CreatePipe(&in_r, &in_w, &sa, 0)) die("CreatePipe(in): %lu", (unsigned long)GetLastError());
+        SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
+    } else {
+        in_r = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    }
+    Buf cmd = {0}; put(&cmd, "", 0);
+    for (int i = 0; argv[i]; i++) {
+        if (i) put(&cmd, " ", 1);
+        win_quote_arg(&cmd, argv[i]);
+    }
+    char *env_block = win_build_env_block(how);
+    STARTUPINFOA si;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = in_r;
+    si.hStdOutput = out_w;
+    si.hStdError = how.merged ? out_w : err_w;
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof pi);
+    fflush(NULL);
+    BOOL ok = CreateProcessA(NULL, cmd.s, NULL, NULL, TRUE, 0, env_block, how.cwd, &si, &pi);
+    DWORD spawn_err = ok ? 0 : GetLastError();
+    free(cmd.s);
+    free(env_block);
+    CloseHandle(out_w);
+    if (err_w) CloseHandle(err_w);
+    if (in_r && in_r != INVALID_HANDLE_VALUE) CloseHandle(in_r);
+    if (!ok) {
+        CloseHandle(out_r);
+        if (err_r) CloseHandle(err_r);
+        if (in_w) CloseHandle(in_w);
+        char *msg = say("%s: CreateProcess failed (%lu)\n", argv[0], (unsigned long)spawn_err);
+        return (Ran){ 127, copy_of(""), 0, msg, strlen(msg) };
+    }
+    Buf o = {0}, e = {0}; put(&o, "", 0); put(&e, "", 0);
+    WinDrainArg oa = { out_r, &o };
+    WinDrainArg ea = { err_r, &e };
+    WinFeedArg  ia = { in_w, how.input, how.input_n };
+    HANDLE t_out = CreateThread(NULL, 0, win_drain_pipe, &oa, 0, NULL);
+    HANDLE t_err = err_r ? CreateThread(NULL, 0, win_drain_pipe, &ea, 0, NULL) : NULL;
+    HANDLE t_in  = in_w  ? CreateThread(NULL, 0, win_feed_pipe,  &ia, 0, NULL) : NULL;
+    DWORD timeout = how.seconds > 0 ? (DWORD)how.seconds * 1000u : INFINITE;
+    DWORD wr = WaitForSingleObject(pi.hProcess, timeout);
+    int late = 0;
+    if (wr == WAIT_TIMEOUT) {
+        TerminateProcess(pi.hProcess, 124);
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        late = 1;
+    }
+    if (t_in)  { WaitForSingleObject(t_in,  INFINITE); CloseHandle(t_in); }
+    if (t_out) { WaitForSingleObject(t_out, INFINITE); CloseHandle(t_out); }
+    if (t_err) { WaitForSingleObject(t_err, INFINITE); CloseHandle(t_err); }
+    DWORD ec = 0;
+    GetExitCodeProcess(pi.hProcess, &ec);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return (Ran){ late ? 124 : (int)ec, o.s, o.n, e.s, e.n };
+}
+#else
 extern char **environ;
 
 TOOL Ran run(char *const argv[], How how) {
@@ -324,6 +709,7 @@ TOOL Ran run(char *const argv[], How how) {
     int st = 0; while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     return (Ran){ late ? 124 : WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st), o.s, o.n, e.s, e.n };
 }
+#endif
 // what a command says when it is asked and comes back with 0, without the space at its ends
 TOOL char *asked(char *const argv[], const char *cwd) {
     Ran r = run(argv, (How){.cwd = cwd});

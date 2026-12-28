@@ -1,8 +1,11 @@
 // Scoring only. Lean independently decides where incremental elaboration can resume.
 #include <lean/lean.h>
-
+#ifdef _WIN32
+#include <stdlib.h>
+#else
 extern int setenv(const char *, const char *, int);
 extern int unsetenv(const char *);
+#endif
 
 size_t glean_prefix_bytes(b_lean_obj_arg a, b_lean_obj_arg b) {
     const char *x = lean_string_cstr(a), *y = lean_string_cstr(b);
@@ -31,8 +34,12 @@ size_t glean_prefix_bytes(b_lean_obj_arg a, b_lean_obj_arg b) {
 lean_obj_res glean_setenv(b_lean_obj_arg key, b_lean_obj_arg val, lean_obj_arg world) {
     const char *k = lean_string_cstr(key);
     const char *v = lean_string_cstr(val);
+#ifdef _WIN32
+    _putenv_s(k, v[0] == '\0' ? "" : v);
+#else
     if (v[0] == '\0') unsetenv(k);
     else setenv(k, v, 1);
+#endif
     (void)world;
     return lean_io_result_mk_ok(lean_box(0));
 }

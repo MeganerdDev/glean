@@ -183,7 +183,7 @@ static int gate_run(const J *g, char **said) {
     List argv = texts(at(g, "run")); const char *says = str(at(g, "says"));
     int make = !strcmp(argv.v[0], "make"); char *program = argv.v[0];
     if (!make) {
-        char *inside = realpath(under(argv.v[0]), NULL), *home = say("%s/", root);
+        char *inside = tool_realpath_opt(under(argv.v[0])), *home = say("%s/", root);
         if (!inside || !is_file(inside) || !starts(inside, home)) refused("%s is not a program of this repository", argv.v[0]);
         program = inside;
     }
@@ -354,7 +354,7 @@ int main(int argc, char **argv) {
             }
         }
     }
-    char *path = realpath(graph, NULL); if (!path) path = copy_of(graph);
+    char *path = tool_realpath_opt(graph); if (!path) path = copy_of(graph);
     const J *g = read_graph(path); nodes = at(g, "nodes");
     mark = need(nodes->len * sizeof *mark); ordered = need(nodes->len * sizeof *ordered);
     for (size_t i = 0; i < nodes->len; i++) { trail.n = 0; visit(i); }
@@ -372,7 +372,11 @@ int main(int argc, char **argv) {
         }
     }
     char *slash = strrchr(path, '/'); root = slash ? keep(path, (size_t)(slash - path)) : "."; if (!*root) root = "/";
+#ifdef _WIN32
+    glean = getenv("GLEAN") ? getenv("GLEAN") : "glean.exe";
+#else
     glean = getenv("GLEAN") ? getenv("GLEAN") : "glean";
+#endif
     Row *rows = need(nodes->len * sizeof *rows); size_t n = 0, passed = 0; List stands = {0};
     for (size_t o = 0; o < placed; o++) {
         const J *node = nodes->v[ordered[o]]; const char *id = str(at(node, "id"));

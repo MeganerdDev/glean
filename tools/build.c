@@ -150,7 +150,12 @@ typedef struct {
     int pending_deps;
     int state;   // 0=waiting, 1=running, 2=done, 3=failed
     int hit;
+#ifdef _WIN32
+    HANDLE thr;
+    int exit_code;
+#else
     pid_t pid;
+#endif
     char *in_sha;
     char *olean_sha;
 } LeanMod;
@@ -318,6 +323,17 @@ static void mark_lean_done(int idx) {
     }
 }
 
+#ifdef _WIN32
+static DWORD WINAPI win_lean_worker(LPVOID vp) {
+    LeanMod *m = (LeanMod *)vp;
+    Ran r = run(ARGV(lean, "-DwarningAsError=true", "-R", m->from, "-c", m->c_path, "-o", m->olean_path, m->src_path), (How){0});
+    spit(m->log_path, r.out, r.out_n);
+    spit(m->err_path, r.err, r.err_n);
+    m->exit_code = r.code;
+    return 0;
+}
+#endif
+
 static void run_lean_dag(int jobs) {
     for (int i = 0; i < nmods; i++) parse_lean_deps(i);
     int done = 0, active = 0, first_failed = -1;
@@ -343,6 +359,11 @@ static void run_lean_dag(int jobs) {
                 free(dir);
                 trace_log("lean-compile %s", m->stem);
                 fflush(NULL);
+#ifdef _WIN32
+                m->exit_code = 1;
+                m->thr = CreateThread(NULL, 0, win_lean_worker, m, 0, NULL);
+                if (!m->thr) die("CreateThread failed (%lu)", (unsigned long)GetLastError());
+#else
                 pid_t pid = fork();
                 if (pid < 0) die("fork: %s", strerror(errno));
                 if (!pid) {
@@ -352,6 +373,7 @@ static void run_lean_dag(int jobs) {
                     _exit(r.code ? (r.code < 126 ? r.code : 1) : 0);
                 }
                 m->pid = pid;
+#endif
                 m->state = 1;
                 active++;
                 progressed = 1;
@@ -368,19 +390,32 @@ static void run_lean_dag(int jobs) {
             if (done < nmods) die("cyclic lean import dependency");
             break;
         }
+        int idx = -1, code = 1;
+#ifdef _WIN32
+        HANDLE hs[64];
+        int hmap[64];
+        DWORD nh = 0;
+        for (int i = 0; i < nmods; i++) if (mods[i].state == 1) { hs[nh] = mods[i].thr; hmap[nh] = i; nh++; }
+        DWORD wr = WaitForMultipleObjects(nh, hs, FALSE, INFINITE);
+        if (wr >= WAIT_OBJECT_0 + nh) die("WaitForMultipleObjects failed");
+        idx = hmap[wr - WAIT_OBJECT_0];
+        CloseHandle(mods[idx].thr);
+        mods[idx].thr = NULL;
+        code = mods[idx].exit_code;
+#else
         int st = 0;
         pid_t w = waitpid(-1, &st, 0);
         if (w < 0) { if (errno == EINTR) continue; die("waitpid: %s", strerror(errno)); }
-        int idx = -1;
         for (int i = 0; i < nmods; i++) if (mods[i].state == 1 && mods[i].pid == w) { idx = i; break; }
         if (idx < 0) continue;
+        code = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+#endif
         active--;
         LeanMod *m = &mods[idx];
         char *err = slurp(m->err_path, NULL);
         if (err && *err) { fputs(err, stderr); fflush(stderr); }
         free(err);
         unlink(m->err_path);
-        int code = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
         if (code != 0) {
             m->state = 3;
             if (first_failed < 0) first_failed = idx;
@@ -411,7 +446,13 @@ typedef struct {
     char *obj_sha;
     int hit;
     int state;      // 0=waiting, 1=running, 2=done, 3=failed
+#ifdef _WIN32
+    HANDLE thr;
+    int exit_code;
+    List run_cmd;
+#else
     pid_t pid;
+#endif
 } CJob;
 
 static CJob cjobs[32];
@@ -462,6 +503,17 @@ static int try_cjob_stamp_hit(CJob *j) {
     return 1;
 }
 
+#ifdef _WIN32
+static DWORD WINAPI win_cjob_worker(LPVOID vp) {
+    CJob *j = (CJob *)vp;
+    Ran r = run(j->run_cmd.v, (How){0});
+    spit(j->out_path, r.out, r.out_n);
+    spit(j->err_path, r.err, r.err_n);
+    j->exit_code = r.code;
+    return 0;
+}
+#endif
+
 static void run_cjobs_parallel(int jobs, const char *ccache_bin) {
     int todo = 0;
     for (int i = 0; i < ncjobs; i++) {
@@ -489,6 +541,12 @@ static void run_cjobs_parallel(int jobs, const char *ccache_bin) {
             for (size_t k = 0; k < j->argv.n; k++) push(&cmd, j->argv.v[k]);
             push(&cmd, NULL);
             fflush(NULL);
+#ifdef _WIN32
+            j->run_cmd = cmd;
+            j->exit_code = 1;
+            j->thr = CreateThread(NULL, 0, win_cjob_worker, j, 0, NULL);
+            if (!j->thr) die("CreateThread failed (%lu)", (unsigned long)GetLastError());
+#else
             pid_t pid = fork();
             if (pid < 0) die("fork: %s", strerror(errno));
             if (!pid) {
@@ -499,16 +557,33 @@ static void run_cjobs_parallel(int jobs, const char *ccache_bin) {
             }
             free(cmd.v);
             j->pid = pid;
+#endif
             j->state = 1;
             active++;
         }
         if (active == 0) break;
+        int idx = -1, code = 1;
+#ifdef _WIN32
+        HANDLE hs[32];
+        int hmap[32];
+        DWORD nh = 0;
+        for (int i = 0; i < ncjobs; i++) if (cjobs[i].state == 1) { hs[nh] = cjobs[i].thr; hmap[nh] = i; nh++; }
+        DWORD wr = WaitForMultipleObjects(nh, hs, FALSE, INFINITE);
+        if (wr >= WAIT_OBJECT_0 + nh) die("WaitForMultipleObjects failed");
+        idx = hmap[wr - WAIT_OBJECT_0];
+        CloseHandle(cjobs[idx].thr);
+        cjobs[idx].thr = NULL;
+        free(cjobs[idx].run_cmd.v);
+        cjobs[idx].run_cmd = (List){0};
+        code = cjobs[idx].exit_code;
+#else
         int st = 0;
         pid_t w = waitpid(-1, &st, 0);
         if (w < 0) { if (errno == EINTR) continue; die("waitpid: %s", strerror(errno)); }
-        int idx = -1;
         for (int i = 0; i < ncjobs; i++) if (cjobs[i].state == 1 && cjobs[i].pid == w) { idx = i; break; }
         if (idx < 0) continue;
+        code = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+#endif
         active--;
         CJob *j = &cjobs[idx];
         char *out = slurp(j->out_path, NULL), *err = slurp(j->err_path, NULL);
@@ -516,7 +591,6 @@ static void run_cjobs_parallel(int jobs, const char *ccache_bin) {
         if (err && *err) { fputs(err, stderr); fflush(stderr); }
         free(out); free(err);
         unlink(j->out_path); unlink(j->err_path);
-        int code = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
         if (code != 0) {
             j->state = 3;
             if (first_failed < 0) first_failed = idx;
@@ -556,12 +630,19 @@ int main(void) {
     build = at_path(root, ".build"); lib = at_path(build, "lean"); c = at_path(build, "c"); stamps = at_path(build, "stamps");
     char *out = at_path(build, "toolchain");
     mkdirs(lib); mkdirs(c); mkdirs(stamps); mkdirs(at_path(out, "bin"));
+#ifdef _WIN32
+    char *prefix = real(asked(ARGV("lean.exe", "--print-prefix"), NULL));
+    if (!strcmp(prefix, real(out))) die("select the upstream toolchain to bootstrap glean");
+    lean = at_path(prefix, "bin/lean.exe");
+    char *leanc = is_file(at_path(prefix, "bin/leanc.exe")) ? at_path(prefix, "bin/leanc.exe") : at_path(prefix, "bin/leanc");
+#else
     char *prefix = real(asked(ARGV("lean", "--print-prefix"), NULL));
     if (!strcmp(prefix, real(out))) die("select the upstream toolchain to bootstrap glean");
     lean = at_path(prefix, "bin/lean"); char *leanc = at_path(prefix, "bin/leanc");
+#endif
     lean_version = asked(ARGV(lean, "--version"), NULL);
     if (!strstr(lean_version, "version 4.35.0,")) die("select leanprover/lean4:v4.35.0 for this checkout");
-    setenv("LEAN_PATH", lib, 1);
+    tool_setenv("LEAN_PATH", lib);
     allowed = words_of(at(spec, "allowed_axioms"));
 
     // generate worker.lean up front (write-only-if-changed) so worker and glean participate in the unified Lean DAG
@@ -656,12 +737,25 @@ int main(void) {
     // what the printed c of a whole program stands on: the nest, and the cursor of the machine
     mkdirs(at_path(out, "lib/glean")); copy_if_diff("src/glean/nest.h", at_path(out, "lib/glean/nest.h")); copy_if_diff(machine_inc, at_path(out, "lib/glean/glean_machine.inc"));
     for (size_t i = 0; i < bins.n; i++) {
-        if (!strcmp(bins.v[i], "lean") || !strcmp(bins.v[i], "glean")) continue;
+        if (!strcmp(bins.v[i], "lean") || !strcmp(bins.v[i], "glean") ||
+            !strcmp(bins.v[i], "lean.exe") || !strcmp(bins.v[i], "glean.exe")) continue;
         char *from = say("%s/bin/%s", prefix, bins.v[i]), *to = say("%s/bin/%s", out, bins.v[i]);
+#ifdef _WIN32
+        copy_if_diff(from, to);
+#else
         if (strcmp(bins.v[i], "lake")) relink_if_needed(from, to); else copy_if_diff(from, to);
+#endif
     }
 
+#ifdef _WIN32
+    char *cc = getenv("CC");
+    if (!cc || !*cc) {
+        char *lean_clang = at_path(prefix, "bin/clang.exe");
+        cc = is_file(lean_clang) ? lean_clang : "clang";
+    }
+#else
     char *cc = getenv("CC") ? getenv("CC") : "cc";
+#endif
     char *ccache_bin = find_ccache();
 
     // register all 14 c compilation units (7 core + prefix + 6 lean-generated units) for parallel stamped compilation
@@ -704,22 +798,25 @@ int main(void) {
 
     run_cjobs_parallel(jobs, ccache_bin);
 
-#ifdef __APPLE__
-    const char *here = "@executable_path";
+#ifdef _WIN32
+    char *glean_bin = at_path(out, "bin/glean.exe");
 #else
-    const char *here = "$ORIGIN";
-#endif
-    // the shared libraries are named after what needs them. on linux the driver names only lake's, which the linker drops as unasked for, so lean's own are named here
     char *glean_bin = at_path(out, "bin/glean");
+#endif
     List link = {0};
     push(&link, leanc); push(&link, "-O2"); push(&link, at_path(build, "prefix.o")); push(&link, at_path(build, "main.o")); push(&link, at_path(build, "glean.o")); push(&link, at_path(build, "laws.o")); push(&link, at_path(build, "graph.o"));
     push(&link, at_path(build, "machine.o")); push(&link, at_path(build, "boundary.o")); push(&link, at_path(build, "pbit_core.o"));
     for (int i = 0; i < 6; i++) push(&link, say("%s/%s.o", build, units[i]));
     push(&link, "-leanshared");
-#ifndef __APPLE__
+#if defined(_WIN32)
+    push(&link, "-lleanshared"); push(&link, "-lleanshared_1"); push(&link, "-lleanshared_2"); push(&link, "-lInit_shared");
+    push(&link, "-o"); push(&link, glean_bin); push(&link, NULL);
+#elif defined(__APPLE__)
+    push(&link, say("-Wl,-rpath,%s/../lib", "@executable_path")); push(&link, say("-Wl,-rpath,%s/../lib/lean", "@executable_path")); push(&link, "-o"); push(&link, glean_bin); push(&link, NULL);
+#else
     push(&link, "-Wl,--no-as-needed"); push(&link, "-lleanshared"); push(&link, "-lleanshared_1"); push(&link, "-lleanshared_2"); push(&link, "-lInit_shared");
+    push(&link, say("-Wl,-rpath,%s/../lib", "$ORIGIN")); push(&link, say("-Wl,-rpath,%s/../lib/lean", "$ORIGIN")); push(&link, "-o"); push(&link, glean_bin); push(&link, NULL);
 #endif
-    push(&link, say("-Wl,-rpath,%s/../lib", here)); push(&link, say("-Wl,-rpath,%s/../lib/lean", here)); push(&link, "-o"); push(&link, glean_bin); push(&link, NULL);
 
     Buf lsig = {0};
     addf(&lsig, "link-glean-v1\n%s\n", lean_version);
@@ -751,7 +848,11 @@ int main(void) {
         spit_atomic(link_stamp, st_text, strlen(st_text));
         free(st_text); free(bin_sha);
     }
+#ifdef _WIN32
+    copy_if_diff(glean_bin, at_path(out, "bin/lean.exe"));
+#else
     relink_if_needed("glean", at_path(out, "bin/lean"));
+#endif
     must(ARGV(glean_bin, "--glean-version"));
     return 0;
 }
