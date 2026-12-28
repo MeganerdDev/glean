@@ -34,24 +34,75 @@ static List audited(const char *src) {
     List out = {0}; push(&out, say("%zu distinct public declarations checked", seen.n)); push(&out, say("Axioms used across the list %s", join(&deps, ", ")));
     return out;
 }
+#ifdef _WIN32
+#define PAPER_PATH_SEP ";"
+#define PAPER_EXE_SUFFIX ".exe"
+#else
+#define PAPER_PATH_SEP ":"
+#define PAPER_EXE_SUFFIX ""
+#endif
+
+static const char *paper_basename(const char *path) {
+    const char *a = strrchr(path, '/');
+    const char *b = strrchr(path, '\\');
+    const char *s = (a && b) ? (a > b ? a : b) : (a ? a : b);
+    return s ? s + 1 : path;
+}
+
+static char *paper_dirname(const char *path) {
+    char *p = copy_of(path);
+    char *a = strrchr(p, '/');
+    char *b = strrchr(p, '\\');
+    char *s = (a && b) ? (a > b ? a : b) : (a ? a : b);
+    if (s) *s = 0; else p = ".";
+    return p;
+}
+
 static const char **world(const char *path) { const char **env = need(3 * sizeof *env); env[0] = say("LEAN_PATH=%s", path); env[1] = "LEAN_SRC_PATH"; return env; }
 static char *libraries(const char *packages) {
     List p = listdir(packages), libs = {0};
     for (size_t i = 0; i < p.n; i++) if (is_dir(at_path(packages, p.v[i]))) push(&libs, say("%s/%s/.lake/build/lib/lean", packages, p.v[i]));
-    return join(&libs, ":");
+    return join(&libs, PAPER_PATH_SEP);
 }
+#ifdef _WIN32
+typedef struct {
+    const char *compiler;
+    const char *src;
+    const char *out_olean;
+    const char *lean_file;
+    const char **env;
+    int code;
+} PaperWinJob;
+
+static DWORD WINAPI paper_win_worker(LPVOID arg) {
+    PaperWinJob *j = (PaperWinJob *)arg;
+    char *av[7] = {
+        (char *)j->compiler, "-j2", "-DwarningAsError=true",
+        "-o", (char *)j->out_olean, (char *)j->lean_file, NULL
+    };
+    Ran r = run(av, (How){.cwd = j->src, .env = j->env, .seconds = 300});
+    j->code = r.code;
+    return 0;
+}
+#endif
 static Built build(const char *compiler, const char *source, const char *packages, const char *work) {
-    char *src = at_path(work, "paper"), *out = at_path(work, "objects"); const char *shown = strrchr(compiler, '/') ? strrchr(compiler, '/') + 1 : compiler;
+    char *src = at_path(work, "paper"), *out = at_path(work, "objects"); const char *shown = paper_basename(compiler);
     mkdirs(src); mkdirs(out);
     List all = listdir(source), names = {0};
     for (size_t i = 0; i < all.n; i++) if (ends(all.v[i], ".lean")) { copy_file(at_path(source, all.v[i]), at_path(src, all.v[i])); char *stem = keep(all.v[i], strlen(all.v[i]) - 5); if (strcmp(stem, "Audit")) push(&names, stem); }
     require(names.n == 77, "expected 77 modules plus Audit.lean");
-    List *deps = need(names.n * sizeof *deps); int *state = need(names.n * sizeof *state); pid_t pid[3]; size_t job[3]; double began[3]; int running = 0; size_t done = 0;
+    List *deps = need(names.n * sizeof *deps); int *state = need(names.n * sizeof *state);
+#ifdef _WIN32
+    HANDLE handles[3]; PaperWinJob *wjobs[3];
+#else
+    pid_t pid[3];
+#endif
+    size_t job[3]; double began[3]; int running = 0; size_t done = 0;
     for (size_t i = 0; i < names.n; i++) {
         List text = lines(slurp(say("%s/%s.lean", src, names.v[i]), NULL));
         for (size_t k = 0; k < text.n; k++) if (starts(text.v[k], "import ")) { char *m = keep(text.v[k] + 7, strcspn(text.v[k] + 7, " \t")); if (has(&names, m) && !has(&deps[i], m)) push(&deps[i], m); }
     }
-    const char **env = world(say("%s:%s", out, libraries(packages)));
+    const char **env = world(say("%s%s%s", out, PAPER_PATH_SEP, libraries(packages)));
     Built b = {0}; b.names = names; b.ms = need(names.n * sizeof *b.ms);
     double start = now_ms();
     while (done < names.n) {
@@ -59,6 +110,18 @@ static Built build(const char *compiler, const char *source, const char *package
             if (state[i]) continue;
             int ready = 1; for (size_t k = 0; k < deps[i].n; k++) for (size_t x = 0; x < names.n; x++) if (!strcmp(names.v[x], deps[i].v[k]) && state[x] != 2) ready = 0;
             if (!ready) continue;
+#ifdef _WIN32
+            PaperWinJob *wj = need(sizeof *wj);
+            wj->compiler = compiler;
+            wj->src = src;
+            wj->out_olean = say("%s/%s.olean", out, names.v[i]);
+            wj->lean_file = say("%s.lean", names.v[i]);
+            wj->env = env;
+            wj->code = -1;
+            HANDLE h = CreateThread(NULL, 0, paper_win_worker, wj, 0, NULL);
+            if (!h) die("CreateThread failed");
+            handles[running] = h; wjobs[running] = wj; job[running] = i; began[running++] = now_ms(); state[i] = 1;
+#else
             fflush(NULL); pid_t p = fork(); if (p < 0) die("fork: %s", strerror(errno));
             if (!p) {
                 if (chdir(src)) _exit(127);
@@ -66,8 +129,20 @@ static Built build(const char *compiler, const char *source, const char *package
                 execl(compiler, compiler, "-j2", "-DwarningAsError=true", "-o", say("%s/%s.olean", out, names.v[i]), say("%s.lean", names.v[i]), (char *)NULL); _exit(127);
             }
             pid[running] = p; job[running] = i; began[running++] = now_ms(); state[i] = 1;
+#endif
         }
         require(running > 0, "unresolved module dependencies");
+#ifdef _WIN32
+        DWORD wr = WaitForMultipleObjects((DWORD)running, handles, FALSE, INFINITE);
+        if (wr >= (DWORD)running) die("WaitForMultipleObjects failed");
+        int k = (int)wr;
+        CloseHandle(handles[k]);
+        if (wjobs[k]->code != 0) die("paper: %s could not compile %s", shown, names.v[job[k]]);
+        state[job[k]] = 2; b.ms[job[k]] = now_ms() - began[k]; done++;
+        printf("%s %zu %s %s\n", shown, done, names.v[job[k]], number(b.ms[job[k]], 2)); fflush(stdout);
+        free(wjobs[k]);
+        handles[k] = handles[running - 1]; wjobs[k] = wjobs[running - 1]; job[k] = job[running - 1]; began[k] = began[running - 1]; running--;
+#else
         int st; pid_t p; while ((p = wait(&st)) < 0 && errno == EINTR) {}
         for (int k = 0; k < running; k++) if (pid[k] == p) {
             if (!WIFEXITED(st) || WEXITSTATUS(st)) die("paper: %s could not compile %s", shown, names.v[job[k]]);
@@ -75,6 +150,7 @@ static Built build(const char *compiler, const char *source, const char *package
             printf("%s %zu %s %s\n", shown, done, names.v[job[k]], number(b.ms[job[k]], 2)); fflush(stdout);
             pid[k] = pid[running - 1]; job[k] = job[running - 1]; began[k] = began[running - 1]; running--; break;
         }
+#endif
     }
     Ran r = run(ARGV((char *)compiler, "-DwarningAsError=true", "Audit.lean"), (How){.cwd = src, .env = env, .seconds = 180});
     if (r.code) die("paper: %s could not check Audit.lean\n%s%s", shown, r.out, r.err);
@@ -86,7 +162,7 @@ static Built build(const char *compiler, const char *source, const char *package
 }
 
 int main(int argc, char **argv) {
-    char *root = real("."); const char *paper = NULL, *packages = NULL, *lean = NULL, *glean = at_path(root, ".build/toolchain/bin/glean"), *output = NULL; int subset = 0;
+    char *root = real("."); const char *paper = NULL, *packages = NULL, *lean = NULL, *glean = at_path(root, ".build/toolchain/bin/glean" PAPER_EXE_SUFFIX), *output = NULL; int subset = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--subset")) subset = 1;
         else if (!strcmp(argv[i], "--packages") && i + 1 < argc) packages = argv[++i]; else if (!strcmp(argv[i], "--lean") && i + 1 < argc) lean = argv[++i];
@@ -96,11 +172,11 @@ int main(int argc, char **argv) {
     require(paper != NULL, "point it at the paper's lean directory");
     char *source = real(paper), *pk = packages ? real(packages) : at_path(source, ".lake/packages");
     require(is_dir(pk), "fetch the paper dependencies first");
-    char *l = real(lean ? lean : at_path(asked(ARGV("lean", "--print-prefix"), root), "bin/lean")), *g = real(glean);
+    char *l = real(lean ? lean : at_path(asked(ARGV("lean", "--print-prefix"), root), "bin/lean" PAPER_EXE_SUFFIX)), *g = real(glean);
     char *lv = asked(ARGV(l, "--version"), NULL), *gv = asked(ARGV(g, "--version"), NULL);
     require(!strcmp(lv, gv) && strstr(lv, "4.35.0,"), "expected matching lean 4.35.0 compilers");
     if (!output) output = at_path(root, subset ? ".build/subset.json" : ".build/paper.json");
-    char *parent = copy_of(output), *slash = strrchr(parent, '/'); if (slash) *slash = 0; else parent = ".";
+    char *parent = paper_dirname(output);
     mkdirs(parent);
     const int order[4] = {0, 1, 1, 0}; const char *key[2] = {"lean", "glean"}, *tool[2] = {l, g};
     Buf out = {0};
@@ -123,7 +199,7 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 4; i++) unlink(say("%s/%s.olean", deps, SOURCES[i]));
         List left = listdir(deps); size_t objects = 0; for (size_t i = 0; i < left.n; i++) objects += (size_t)ends(left.v[i], ".olean");
         require(objects == 73, "expected 73 fixed modules");
-        char *path = say("%s:%s", deps, libraries(pk)); double times[2][2]; int nth[2] = {0, 0};
+        char *path = say("%s%s%s", deps, PAPER_PATH_SEP, libraries(pk)); double times[2][2]; int nth[2] = {0, 0};
         for (int i = 0; i < 4; i++) {
             int t = order[i]; char *dest = say("%s/%d", work, i); double began = now_ms(); Ran r;
             if (!t) { mkdirs(dest); for (int k = 0; k < 4; k++) { r = run(ARGV(l, "-o", say("%s/%s.olean", dest, SOURCES[k]), say("%s.lean", SOURCES[k])), (How){.cwd = src, .env = world(path), .seconds = 120}); require(!r.code, "lean could not rebuild a module"); } }
@@ -131,7 +207,7 @@ int main(int argc, char **argv) {
             double elapsed = now_ms() - began; List made = listdir(dest); size_t n = 0;
             for (size_t k = 0; k < made.n; k++) if (ends(made.v[k], ".olean")) { n++; int known = 0; for (int x = 0; x < 4; x++) known |= !strncmp(made.v[k], SOURCES[x], strlen(SOURCES[x])) && strlen(made.v[k]) == strlen(SOURCES[x]) + 6; require(known, "wrong object set"); }
             require(n == 4, "wrong object set");
-            r = run(ARGV(l, "-DwarningAsError=true", "Audit.lean"), (How){.cwd = src, .env = world(say("%s:%s", dest, path)), .seconds = 120});
+            r = run(ARGV(l, "-DwarningAsError=true", "Audit.lean"), (How){.cwd = src, .env = world(say("%s%s%s", dest, PAPER_PATH_SEP, path)), .seconds = 120});
             require(!r.code && !strcmp(r.out, b.report), "different declaration or axiom reports");
             printf("%s %s ms, identical audit\n", key[t], number(elapsed, 3)); fflush(stdout);
             times[t][nth[t]++] = elapsed;

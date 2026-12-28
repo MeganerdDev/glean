@@ -1199,7 +1199,7 @@ def St.cudaKernels (p : Place) (name args : String) (s : St) (back : Bool) (optM
           let bC := bound.c p [] [] optMode
           s!"    \{\n        const int32_t n_ = (int32_t)({bC});\n        if (n_ > 0) \{ const int32_t g_ = (n_ + 255) / 256; glean_k_{name}{suf}_{gidx}<<<g_ < 65535 ? g_ : 65535, 256, 0, glean_stream_>>>({argNames}); }\n    }\n"
       | _, _ => "")
-    some s!"#ifdef __CUDACC__\n{kernels}static inline __attribute__((unused)) void {name}{suf}_cuda_stream({args}, cudaStream_t glean_stream_) \{\n{launches}}\nstatic inline __attribute__((unused)) void {name}{suf}_cuda({args}) \{\n    {name}{suf}_cuda_stream({argNames}, (cudaStream_t)0);\n}\n#endif\n"
+    some s!"#ifdef __CUDACC__\n{kernels}static inline GLEAN_UNUSED void {name}{suf}_cuda_stream({args}, cudaStream_t glean_stream_) \{\n{launches}}\nstatic inline GLEAN_UNUSED void {name}{suf}_cuda({args}) \{\n    {name}{suf}_cuda_stream({argNames}, (cudaStream_t)0);\n}\n#endif\n"
 
 /-- emit O(1) auto-rotor jump functions for pure additive rotor laws (`St.isRotorStep`). -/
 def St.rotorJumpC (p : Place) (stepsVar : String) (optMode : Bool := false) : St → Option String
@@ -1326,7 +1326,7 @@ def St.sl2JumpC (p : Place) (stepsVar : String) (optMode : Bool := false) (s : S
 /-- a step, out and back (plus optional portable CUDA & auto-rotor / O(log T) SL(2,Z) jump helpers) -/
 def St.print (s : St) (p : Place) (name args : String) (emitCuda : Bool := false) (optMode : Bool := false) (cudaOcc : Bool := false) : String :=
   let s' := if optMode then s.optimizeWith p.decl cudaOcc else s
-  let qual := if emitCuda then "static inline __attribute__((unused)) GLEAN_HD void" else "static void"
+  let qual := if emitCuda then "static inline GLEAN_UNUSED GLEAN_HD void" else "static void"
   let shUnused := if !p.shared.isEmpty && ((args.splitOn "*sh").length > 1 || (args.splitOn " sh").length > 1) then "    (void)sh;\n" else ""
   let base := s!"{qual} {name}({args}) \{\n{shUnused}{s'.c p [] "    " 0 [] optMode [] cudaOcc []}}\n{qual} {name}_back({args}) \{\n{shUnused}{s'.back.c p [] "    " 0 [] optMode [] cudaOcc []}}\n"
   let cuda := if !emitCuda then "" else
@@ -1336,19 +1336,19 @@ def St.print (s : St) (p : Place) (name args : String) (emitCuda : Bool := false
       match s'.rotorJumpC p "glean_steps_" optMode, s'.back.rotorJumpC p "glean_steps_" optMode with
       | some fwd, some bwd =>
           if fwd == "" then "" else
-            s!"static inline __attribute__((unused)) void {name}_jump({args}, int64_t glean_steps_) \{\n{fwd}}\nstatic inline __attribute__((unused)) void {name}_jump_back({args}, int64_t glean_steps_) \{\n{bwd}}\n"
+            s!"static inline GLEAN_UNUSED void {name}_jump({args}, int64_t glean_steps_) \{\n{fwd}}\nstatic inline GLEAN_UNUSED void {name}_jump_back({args}, int64_t glean_steps_) \{\n{bwd}}\n"
       | _, _ => ""
     else if !p.nested then
       match s'.sl2JumpC p "glean_steps_" optMode, s'.back.sl2JumpC p "glean_steps_" optMode with
       | some fwd, some bwd =>
-          s!"static inline __attribute__((unused)) void {name}_jump({args}, int64_t glean_steps_) \{\n{fwd}}\nstatic inline __attribute__((unused)) void {name}_jump_back({args}, int64_t glean_steps_) \{\n{bwd}}\n"
+          s!"static inline GLEAN_UNUSED void {name}_jump({args}, int64_t glean_steps_) \{\n{fwd}}\nstatic inline GLEAN_UNUSED void {name}_jump_back({args}, int64_t glean_steps_) \{\n{bwd}}\n"
       | _, _ => ""
     else ""
   base ++ cuda ++ rotor
 
 def Fn.c (p : Place) (f : Fn) (optMode : Bool := false) (cudaOcc : Bool := false) : String :=
   let body := if optMode then f.body.opt else f.body
-  let sig := s!"static inline __attribute__((unused)) GLEAN_HD int64_t {f.name}({if f.args.isEmpty then "void" else ", ".intercalate (f.args.map fun a => s!"int64_t {cname a}")})"
+  let sig := s!"static inline GLEAN_UNUSED GLEAN_HD int64_t {f.name}({if f.args.isEmpty then "void" else ", ".intercalate (f.args.map fun a => s!"int64_t {cname a}")})"
   if !optMode then
     s!"{sig} \{ return {bare (body.c p [] [] false)}; }\n"
   else
@@ -1368,7 +1368,7 @@ def Place.print (p : Place) (optMode : Bool := false) (emitCuda : Bool := false)
   let shVecHelpers :=
     if !(optMode || emitCuda) then ""
     else String.join ((alignedSharedU32 p).map fun (r, _, _) =>
-      s!"static inline __attribute__((unused)) GLEAN_HD glean_u32x4 glean_sh_load4_{r.name}(const {p.name}_shared *GLEAN_RESTRICT sh, int32_t q) \{ return glean_ldg128_u32x4((const uint32_t *)&sh->{r.name}[(size_t)q * 4u]); }\n")
+      s!"static inline GLEAN_UNUSED GLEAN_HD glean_u32x4 glean_sh_load4_{r.name}(const {p.name}_shared *GLEAN_RESTRICT sh, int32_t q) \{ return glean_ldg128_u32x4((const uint32_t *)&sh->{r.name}[(size_t)q * 4u]); }\n")
   let shDecl := if shOwn.isEmpty then "" else
     s!"typedef struct {p.name}_shared \{\n" ++ String.join (shOwn.map fun (r, n) => s!"    {r.type} {r.name}{String.join ((layoutDims n).map fun k => s!"[{k}]")};\n") ++ s!"} {p.name}_shared;\n_Static_assert(sizeof({p.name}_shared) == {" + ".intercalate (shOwn.map fun (r, n) => " * ".intercalate (s!"sizeof({r.type})" :: n.map (s!"({·})")))}, \"every byte is a shared register's\");\n{shVecHelpers}"
   let ownDecl := if own.isEmpty then "" else
@@ -1382,8 +1382,15 @@ def headBase : String := "#ifndef GLEAN_SAID_BASE
 #endif
 #include <stddef.h>
 #include <stdint.h>
+#if defined(_MSC_VER) && !defined(__clang__)
+#define GLEAN_UNUSED
+#else
+#define GLEAN_UNUSED __attribute__((unused))
+#endif
 #if defined(__GNUC__) || defined(__clang__) || defined(__CUDACC__)
 #define GLEAN_RESTRICT __restrict__
+#elif defined(_MSC_VER)
+#define GLEAN_RESTRICT __restrict
 #else
 #define GLEAN_RESTRICT
 #endif
@@ -1404,6 +1411,59 @@ def headBase : String := "#ifndef GLEAN_SAID_BASE
 #ifndef __auto_type
 #define __auto_type auto
 #endif
+#if defined(_MSC_VER) && !defined(__clang__) && !defined(_Static_assert)
+#define _Static_assert static_assert
+#endif
+#elif defined(_MSC_VER) && !defined(__clang__)
+#ifndef __auto_type
+#define __auto_type int64_t
+#endif
+#endif
+#if defined(__CUDA_ARCH__)
+#define GLEAN_CLZ32(x) __clz((int)(x))
+#define GLEAN_CLZ64(x) __clzll((long long)(x))
+#define GLEAN_CTZ32(x) __clz((int)__brev((unsigned int)(x)))
+#define GLEAN_CTZ64(x) __clzll((long long)__brevll((unsigned long long)(x)))
+#define GLEAN_POPC32(x) __popc((unsigned int)(x))
+#define GLEAN_POPC64(x) __popcll((unsigned long long)(x))
+#elif defined(_MSC_VER) && !defined(__clang__)
+static inline int glean_swar_popc32_(uint32_t x) {
+    x -= (x >> 1) & 0x55555555u;
+    x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);
+    return (int)((((x + (x >> 4)) & 0x0F0F0F0Fu) * 0x01010101u) >> 24);
+}
+static inline int glean_swar_popc64_(uint64_t x) {
+    x -= (x >> 1) & UINT64_C(0x5555555555555555);
+    x = (x & UINT64_C(0x3333333333333333)) + ((x >> 2) & UINT64_C(0x3333333333333333));
+    return (int)((((x + (x >> 4)) & UINT64_C(0x0F0F0F0F0F0F0F0F)) * UINT64_C(0x0101010101010101)) >> 56);
+}
+static inline int glean_swar_clz32_(uint32_t x) {
+    x |= x >> 1; x |= x >> 2; x |= x >> 4; x |= x >> 8; x |= x >> 16;
+    return 32 - glean_swar_popc32_(x);
+}
+static inline int glean_swar_clz64_(uint64_t x) {
+    x |= x >> 1; x |= x >> 2; x |= x >> 4; x |= x >> 8; x |= x >> 16; x |= x >> 32;
+    return 64 - glean_swar_popc64_(x);
+}
+static inline int glean_swar_ctz32_(uint32_t x) {
+    return x == 0u ? 32 : glean_swar_popc32_((x & (0u - x)) - 1u);
+}
+static inline int glean_swar_ctz64_(uint64_t x) {
+    return x == 0ULL ? 64 : glean_swar_popc64_((x & (UINT64_C(0) - x)) - 1u);
+}
+#define GLEAN_CLZ32(x) glean_swar_clz32_((uint32_t)(x))
+#define GLEAN_CLZ64(x) glean_swar_clz64_((uint64_t)(x))
+#define GLEAN_CTZ32(x) glean_swar_ctz32_((uint32_t)(x))
+#define GLEAN_CTZ64(x) glean_swar_ctz64_((uint64_t)(x))
+#define GLEAN_POPC32(x) glean_swar_popc32_((uint32_t)(x))
+#define GLEAN_POPC64(x) glean_swar_popc64_((uint64_t)(x))
+#else
+#define GLEAN_CLZ32(x) __builtin_clz((unsigned int)(x))
+#define GLEAN_CLZ64(x) __builtin_clzll((unsigned long long)(x))
+#define GLEAN_CTZ32(x) __builtin_ctz((unsigned int)(x))
+#define GLEAN_CTZ64(x) __builtin_ctzll((unsigned long long)(x))
+#define GLEAN_POPC32(x) __builtin_popcount((unsigned int)(x))
+#define GLEAN_POPC64(x) __builtin_popcountll((unsigned long long)(x))
 #endif
 /* with GLEAN_TRUE every number the theorem asks for is looked at, and at the end it says how many were not so */
 #ifdef GLEAN_TRUE
@@ -1420,8 +1480,14 @@ __managed__ static unsigned long long glean_asked, glean_wrong;
 static int64_t glean_asked, glean_wrong;
 #define glean_true(c) ((void)(glean_asked++, glean_wrong += !(c)))
 #endif
+#if defined(_MSC_VER) && !defined(__clang__)
+static void glean_says(void) { fprintf(stderr, \"%lld numbers were asked for and %lld of them were wrong\\n\", (long long)glean_asked, (long long)glean_wrong); }
+#pragma section(\".CRT$XPU\", read)
+__declspec(allocate(\".CRT$XPU\")) static void (*const glean_says_reg_)(void) = glean_says;
+#else
 static __attribute__((destructor)) void glean_says(void) { fprintf(stderr, \"%lld numbers were asked for and %lld of them were wrong\\n\", (long long)glean_asked, (long long)glean_wrong); }
-static inline __attribute__((unused)) uint64_t glean_sum(const void *p, size_t n) {
+#endif
+static inline GLEAN_UNUSED uint64_t glean_sum(const void *p, size_t n) {
     const unsigned char *b = (const unsigned char *)p;
     uint64_t h0 = UINT64_C(1469598103934665603), h1 = UINT64_C(1469598103934665603) ^ UINT64_C(0x9e3779b97f4a7c15);
     uint64_t h2 = UINT64_C(1469598103934665603) ^ UINT64_C(0xbf58476d1ce4e5b9), h3 = UINT64_C(1469598103934665603) ^ UINT64_C(0x94d049bb133111eb);
@@ -1440,13 +1506,13 @@ static inline __attribute__((unused)) uint64_t glean_sum(const void *p, size_t n
 #define glean_true(c) ((void)0)
 #endif
 /* v + e in the m numbers from lo on, for a v that is one of them */
-static inline __attribute__((unused)) GLEAN_HD int32_t glean_round(int32_t v, int64_t e, int32_t lo, int32_t m) {
+static inline GLEAN_UNUSED GLEAN_HD int32_t glean_round(int32_t v, int64_t e, int32_t lo, int32_t m) {
     int64_t s = (int64_t)v + (e % (int64_t)m);
     s -= (int64_t)m & -(int64_t)(s >= (int64_t)lo + (int64_t)m);
     s += (int64_t)m & -(int64_t)(s < (int64_t)lo);
     return (int32_t)s;
 }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_rest(int64_t a, int64_t m) { const int64_t r = a % m; return r < 0 ? r + m : r; }
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_rest(int64_t a, int64_t m) { const int64_t r = a % m; return r < 0 ? r + m : r; }
 #define GLEAN_SWAP(T, a, b) do { const T s_ = (a); (a) = (b); (b) = s_; } while (0)
 #endif
 "
@@ -1454,23 +1520,23 @@ static inline __attribute__((unused)) GLEAN_HD int64_t glean_rest(int64_t a, int
 def headFixedQ : String := "#ifndef GLEAN_SAID_FIXEDQ
 #define GLEAN_SAID_FIXEDQ
 /* numbers with thirty-two bits after the point: pure integer, 0-libm, freestanding across CPU, 0-import wasm32 and CUDA */
-#if defined(__wasm32__) || !defined(__SIZEOF_INT128__)
+#if defined(__wasm32__) || !defined(__SIZEOF_INT128__) || (defined(_MSC_VER) && !defined(__clang__))
 typedef struct { uint64_t hi, lo; } glean_u128;
-static inline __attribute__((unused)) glean_u128 glean_umul128(uint64_t a, uint64_t b) {
+static inline GLEAN_UNUSED GLEAN_HD glean_u128 glean_umul128(uint64_t a, uint64_t b) {
     const uint64_t a0 = (uint32_t)a, a1 = a >> 32, b0 = (uint32_t)b, b1 = b >> 32;
     const uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
     const uint64_t mid = (p00 >> 32) + (uint32_t)p01 + (uint32_t)p10;
     glean_u128 r; r.lo = (mid << 32) | (uint32_t)p00; r.hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32); return r;
 }
-static inline __attribute__((unused)) glean_u128 glean_uadd128(glean_u128 a, glean_u128 b) {
+static inline GLEAN_UNUSED GLEAN_HD glean_u128 glean_uadd128(glean_u128 a, glean_u128 b) {
     glean_u128 r; r.lo = a.lo + b.lo; r.hi = a.hi + b.hi + (r.lo < a.lo); return r;
 }
-static inline __attribute__((unused)) int glean_ugt128(glean_u128 a, glean_u128 b) { return a.hi != b.hi ? a.hi > b.hi : a.lo > b.lo; }
-static inline __attribute__((unused)) int glean_ule128(glean_u128 a, glean_u128 b) { return !glean_ugt128(a, b); }
-static inline __attribute__((unused)) uint64_t glean_div128(uint64_t hi, uint64_t lo, uint64_t d) {
+static inline GLEAN_UNUSED GLEAN_HD int glean_ugt128(glean_u128 a, glean_u128 b) { return a.hi != b.hi ? a.hi > b.hi : a.lo > b.lo; }
+static inline GLEAN_UNUSED GLEAN_HD int glean_ule128(glean_u128 a, glean_u128 b) { return !glean_ugt128(a, b); }
+static inline GLEAN_UNUSED GLEAN_HD uint64_t glean_div128(uint64_t hi, uint64_t lo, uint64_t d) {
     if (d == 0u) return 0u;
     if (hi == 0u) return lo / d;
-    const int s = __builtin_clzll(d);
+    const int s = GLEAN_CLZ64(d);
     const uint64_t vn = d << s;
     const uint64_t vn1 = vn >> 32, vn0 = (uint32_t)vn;
     const uint64_t un32 = s ? ((hi << s) | (lo >> (64 - s))) : hi;
@@ -1491,7 +1557,7 @@ static inline __attribute__((unused)) uint64_t glean_div128(uint64_t hi, uint64_
     }
     return (q1 << 32) | q0;
 }
-static inline __attribute__((unused)) int64_t glean_mulq(int64_t a, int64_t b) {
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_mulq(int64_t a, int64_t b) {
     const uint64_t ua = a < 0 ? 0 - (uint64_t)a : (uint64_t)a, ub = b < 0 ? 0 - (uint64_t)b : (uint64_t)b;
     const glean_u128 p = glean_umul128(ua, ub);
     if ((a < 0) != (b < 0)) {
@@ -1500,10 +1566,10 @@ static inline __attribute__((unused)) int64_t glean_mulq(int64_t a, int64_t b) {
     }
     return (int64_t)((p.hi << 32) | (p.lo >> 32));
 }
-static inline __attribute__((unused)) uint64_t glean_root128_parts(uint64_t hi, uint64_t lo) {
+static inline GLEAN_UNUSED GLEAN_HD uint64_t glean_root128_parts(uint64_t hi, uint64_t lo) {
     if (hi == 0 && lo == 0) return 0;
     const glean_u128 n = { hi, lo };
-    const int bits = hi ? (128 - __builtin_clzll(hi)) : (64 - __builtin_clzll(lo));
+    const int bits = hi ? (128 - GLEAN_CLZ64(hi)) : (64 - GLEAN_CLZ64(lo));
     const int half = (bits + 1) >> 1;
     uint64_t r = (half >= 64) ? UINT64_MAX : (UINT64_C(1) << half);
     for (int it = 0; it < 7; it++) {
@@ -1516,21 +1582,21 @@ static inline __attribute__((unused)) uint64_t glean_root128_parts(uint64_t hi, 
     while (r < UINT64_MAX && glean_ule128(glean_umul128(r + 1u, r + 1u), n)) r++;
     return r;
 }
-static inline __attribute__((unused)) int64_t glean_sqrtq(int64_t a) { return a <= 0 ? 0 : (int64_t)glean_root128_parts((uint64_t)a >> 32, (uint64_t)a << 32); }
-static inline __attribute__((unused)) int64_t glean_hypq(int64_t a, int64_t b) {
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_sqrtq(int64_t a) { return a <= 0 ? 0 : (int64_t)glean_root128_parts((uint64_t)a >> 32, (uint64_t)a << 32); }
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_hypq(int64_t a, int64_t b) {
     const uint64_t x = a < 0 ? 0 - (uint64_t)a : (uint64_t)a, y = b < 0 ? 0 - (uint64_t)b : (uint64_t)b;
     if ((x | y) >> 62) { const glean_u128 s = glean_uadd128(glean_umul128(x >> 1, x >> 1), glean_umul128(y >> 1, y >> 1)); return (int64_t)glean_root128_parts(s.hi, s.lo) * 2; }
     const glean_u128 s = glean_uadd128(glean_umul128(x, x), glean_umul128(y, y));
     return (int64_t)glean_root128_parts(s.hi, s.lo);
 }
-static inline __attribute__((unused)) int64_t glean_rootq(int64_t a, int64_t b) {
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_rootq(int64_t a, int64_t b) {
     if (a == 0 || b == 0 || (a < 0) != (b < 0)) return 0;
     const glean_u128 p = glean_umul128(a < 0 ? 0 - (uint64_t)a : (uint64_t)a, b < 0 ? 0 - (uint64_t)b : (uint64_t)b);
     return (int64_t)glean_root128_parts(p.hi, p.lo);
 }
 #else
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_mulq(int64_t a, int64_t b) { return (int64_t)(((__int128)a * b) >> 32); }
-static inline __attribute__((unused)) GLEAN_HD uint64_t glean_div128(uint64_t hi, uint64_t lo, uint64_t d) {
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_mulq(int64_t a, int64_t b) { return (int64_t)(((__int128)a * b) >> 32); }
+static inline GLEAN_UNUSED GLEAN_HD uint64_t glean_div128(uint64_t hi, uint64_t lo, uint64_t d) {
 #if defined(__x86_64__) && !defined(__CUDA_ARCH__)
     uint64_t q, r; __asm__(\"divq %4\" : \"=a\"(q), \"=d\"(r) : \"a\"(lo), \"d\"(hi), \"r\"(d) : \"cc\"); (void)r; return q;
 #else
@@ -1538,10 +1604,10 @@ static inline __attribute__((unused)) GLEAN_HD uint64_t glean_div128(uint64_t hi
 #endif
 }
 /* exact floor(sqrt(n)) for all n < 2^126 using pure-integer clz + Heron iteration (0 libm, 0 FP) */
-static inline __attribute__((unused)) GLEAN_HD uint64_t glean_root128(unsigned __int128 n) {
+static inline GLEAN_UNUSED GLEAN_HD uint64_t glean_root128(unsigned __int128 n) {
     if (n == 0) return 0;
     const uint64_t hi = (uint64_t)(n >> 64);
-    const int bits = hi ? (128 - __builtin_clzll(hi)) : (64 - __builtin_clzll((uint64_t)n));
+    const int bits = hi ? (128 - GLEAN_CLZ64(hi)) : (64 - GLEAN_CLZ64((uint64_t)n));
     const int half = (bits + 1) >> 1;
     uint64_t r = (half >= 64) ? UINT64_MAX : (UINT64_C(1) << half);
     for (int it = 0; it < 7; it++) {
@@ -1554,25 +1620,21 @@ static inline __attribute__((unused)) GLEAN_HD uint64_t glean_root128(unsigned _
     while ((unsigned __int128)(r + 1) * (r + 1) <= n) r++;
     return r;
 }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_sqrtq(int64_t a) { return a <= 0 ? 0 : (int64_t)glean_root128((unsigned __int128)(uint64_t)a << 32); }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_hypq(int64_t a, int64_t b) {
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_sqrtq(int64_t a) { return a <= 0 ? 0 : (int64_t)glean_root128((unsigned __int128)(uint64_t)a << 32); }
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_hypq(int64_t a, int64_t b) {
     const uint64_t x = a < 0 ? 0 - (uint64_t)a : (uint64_t)a, y = b < 0 ? 0 - (uint64_t)b : (uint64_t)b;
     if ((x | y) >> 62) return (int64_t)glean_root128((unsigned __int128)(x >> 1) * (x >> 1) + (unsigned __int128)(y >> 1) * (y >> 1)) * 2;
     return (int64_t)glean_root128((unsigned __int128)x * x + (unsigned __int128)y * y);
 }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_rootq(int64_t a, int64_t b) {
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_rootq(int64_t a, int64_t b) {
     if (a == 0 || b == 0 || (a < 0) != (b < 0)) return 0;
     return (int64_t)glean_root128((unsigned __int128)(a < 0 ? 0 - (uint64_t)a : (uint64_t)a) * (b < 0 ? 0 - (uint64_t)b : (uint64_t)b));
 }
 #endif
 /* fast branchless zero-LUT Q32.32 log2 via t=(x-1)/(x+1) in pure 64-bit integer arithmetic (0 LUT, 0 FP, 0 FMA, 0 libm, bit-exact across CPU/wasm32/CUDA) */
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_log2q(int64_t a) {
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_log2q(int64_t a) {
     if (a <= 0) return -(INT64_C(64) << 32);
-#ifdef __CUDA_ARCH__
-    const int e = 63 - __clzll((long long)a);
-#else
-    const int e = 63 - __builtin_clzll((uint64_t)a);
-#endif
+    const int e = 63 - GLEAN_CLZ64((uint64_t)a);
     const int64_t r = (int64_t)(e - 32) * (INT64_C(1) << 32);
     const uint64_t m = e >= 32 ? (uint64_t)a >> (e - 32) : (uint64_t)a << (32 - e);
     const uint64_t t = ((m - (UINT64_C(1) << 32)) << 32) / (m + (UINT64_C(1) << 32));
@@ -1588,7 +1650,7 @@ static inline __attribute__((unused)) GLEAN_HD int64_t glean_log2q(int64_t a) {
     if (frac >= (UINT64_C(1) << 32)) frac = (UINT64_C(1) << 32) - 1u;
     return r | (int64_t)frac;
 }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_divq(int64_t a, int64_t b) {
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_divq(int64_t a, int64_t b) {
     const uint64_t ua = a < 0 ? 0 - (uint64_t)a : (uint64_t)a, ub = b < 0 ? 0 - (uint64_t)b : (uint64_t)b, most = UINT64_MAX >> 1;
     if (b == 0) return 0;
     uint64_t q = (ua >> 32) >= ub ? most : glean_div128(ua >> 32, ua << 32, ub);
@@ -1605,45 +1667,63 @@ def headIeeeFloat : String := "#ifndef GLEAN_SAID_IEEE
 #pragma STDC FP_CONTRACT OFF
 #elif defined(__GNUC__)
 #pragma GCC optimize(\"fp-contract=off\")
+#elif defined(_MSC_VER)
+#include <math.h>
+#include <string.h>
 #endif
-static inline __attribute__((unused)) GLEAN_HD float glean_f(int64_t a) { const uint32_t u = (uint32_t)a; float f; __builtin_memcpy(&f, &u, 4); return f; }
-static inline __attribute__((unused)) GLEAN_HD double glean_d(int64_t a) { const uint64_t u = (uint64_t)a; double f; __builtin_memcpy(&f, &u, 8); return f; }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_fb(float f) { uint32_t u; __builtin_memcpy(&u, &f, 4); return f != f ? INT64_C(0x7fc00000) : (int64_t)(int32_t)u; }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_db(double f) { uint64_t u; __builtin_memcpy(&u, &f, 8); return f != f ? INT64_C(0x7ff8000000000000) : (int64_t)u; }
-#define GLEAN_FLOAT(n, T, get, e) static inline __attribute__((unused)) GLEAN_HD int64_t glean_##n(int64_t a, int64_t b) { const T x = get(a), y = get(b); return e; }
+#if defined(_MSC_VER) && !defined(__clang__)
+#define GLEAN_MEMCPY memcpy
+#define GLEAN_FMODF fmodf
+#define GLEAN_FMOD fmod
+#define GLEAN_FMAF fmaf
+#define GLEAN_FMAD fma
+#define GLEAN_SQRTD sqrt
+#else
+#define GLEAN_MEMCPY __builtin_memcpy
+#define GLEAN_FMODF __builtin_fmodf
+#define GLEAN_FMOD __builtin_fmod
+#define GLEAN_FMAF __builtin_fmaf
+#define GLEAN_FMAD __builtin_fma
+#define GLEAN_SQRTD __builtin_sqrt
+#endif
+static inline GLEAN_UNUSED GLEAN_HD float glean_f(int64_t a) { const uint32_t u = (uint32_t)a; float f; GLEAN_MEMCPY(&f, &u, 4); return f; }
+static inline GLEAN_UNUSED GLEAN_HD double glean_d(int64_t a) { const uint64_t u = (uint64_t)a; double f; GLEAN_MEMCPY(&f, &u, 8); return f; }
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_fb(float f) { uint32_t u; GLEAN_MEMCPY(&u, &f, 4); return f != f ? INT64_C(0x7fc00000) : (int64_t)(int32_t)u; }
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_db(double f) { uint64_t u; GLEAN_MEMCPY(&u, &f, 8); return f != f ? INT64_C(0x7ff8000000000000) : (int64_t)u; }
+#define GLEAN_FLOAT(n, T, get, e) static inline GLEAN_UNUSED GLEAN_HD int64_t glean_##n(int64_t a, int64_t b) { const T x = get(a), y = get(b); return e; }
 GLEAN_FLOAT(addf, float, glean_f, glean_fb(x + y)) GLEAN_FLOAT(subf, float, glean_f, glean_fb(x - y)) GLEAN_FLOAT(mulf, float, glean_f, glean_fb(x * y)) GLEAN_FLOAT(divf, float, glean_f, glean_fb(x / y))
-GLEAN_FLOAT(remf, float, glean_f, glean_fb(__builtin_fmodf(x, y))) GLEAN_FLOAT(cmpf, float, glean_f, x < y ? -1 : x > y ? 1 : x == y ? 0 : 2)
+GLEAN_FLOAT(remf, float, glean_f, glean_fb(GLEAN_FMODF(x, y))) GLEAN_FLOAT(cmpf, float, glean_f, x < y ? -1 : x > y ? 1 : x == y ? 0 : 2)
 GLEAN_FLOAT(addd, double, glean_d, glean_db(x + y)) GLEAN_FLOAT(subd, double, glean_d, glean_db(x - y)) GLEAN_FLOAT(muld, double, glean_d, glean_db(x * y)) GLEAN_FLOAT(divd, double, glean_d, glean_db(x / y))
-GLEAN_FLOAT(remd, double, glean_d, glean_db(__builtin_fmod(x, y))) GLEAN_FLOAT(cmpd, double, glean_d, x < y ? -1 : x > y ? 1 : x == y ? 0 : 2)
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_fmaf(int64_t a, int64_t b, int64_t c) { return glean_fb(__builtin_fmaf(glean_f(a), glean_f(b), glean_f(c))); }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_fmad(int64_t a, int64_t b, int64_t c) { return glean_db(__builtin_fma(glean_d(a), glean_d(b), glean_d(c))); }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_sqrtd(int64_t a) { return glean_db(__builtin_sqrt(glean_d(a))); }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_ftod(int64_t a) { return glean_db((double)glean_f(a)); }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_dtof(int64_t a) { return glean_fb((float)glean_d(a)); }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_itof(int64_t a) { return glean_fb((float)(int32_t)a); }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_ltof(int64_t a) { return glean_fb((float)a); }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_itod(int64_t a) { return glean_db((double)(int32_t)a); }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_ltod(int64_t a) { return glean_db((double)a); }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_ftoi(int64_t a) { const float x = glean_f(a); return x != x ? 0 : x >= 2147483648.0f ? INT32_MAX : x <= -2147483648.0f ? INT32_MIN : (int32_t)x; }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_ftol(int64_t a) { const float x = glean_f(a); return x != x ? 0 : x >= 9223372036854775808.0f ? INT64_MAX : x <= -9223372036854775808.0f ? INT64_MIN : (int64_t)x; }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_dtoi(int64_t a) { const double x = glean_d(a); return x != x ? 0 : x >= 2147483648.0 ? INT32_MAX : x <= -2147483648.0 ? INT32_MIN : (int32_t)x; }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_dtol(int64_t a) { const double x = glean_d(a); return x != x ? 0 : x >= 9223372036854775808.0 ? INT64_MAX : x <= -9223372036854775808.0 ? INT64_MIN : (int64_t)x; }
+GLEAN_FLOAT(remd, double, glean_d, glean_db(GLEAN_FMOD(x, y))) GLEAN_FLOAT(cmpd, double, glean_d, x < y ? -1 : x > y ? 1 : x == y ? 0 : 2)
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_fmaf(int64_t a, int64_t b, int64_t c) { return glean_fb(GLEAN_FMAF(glean_f(a), glean_f(b), glean_f(c))); }
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_fmad(int64_t a, int64_t b, int64_t c) { return glean_db(GLEAN_FMAD(glean_d(a), glean_d(b), glean_d(c))); }
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_sqrtd(int64_t a) { return glean_db(GLEAN_SQRTD(glean_d(a))); }
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_ftod(int64_t a) { return glean_db((double)glean_f(a)); }
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_dtof(int64_t a) { return glean_fb((float)glean_d(a)); }
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_itof(int64_t a) { return glean_fb((float)(int32_t)a); }
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_ltof(int64_t a) { return glean_fb((float)a); }
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_itod(int64_t a) { return glean_db((double)(int32_t)a); }
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_ltod(int64_t a) { return glean_db((double)a); }
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_ftoi(int64_t a) { const float x = glean_f(a); return x != x ? 0 : x >= 2147483648.0f ? INT32_MAX : x <= -2147483648.0f ? INT32_MIN : (int32_t)x; }
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_ftol(int64_t a) { const float x = glean_f(a); return x != x ? 0 : x >= 9223372036854775808.0f ? INT64_MAX : x <= -9223372036854775808.0f ? INT64_MIN : (int64_t)x; }
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_dtoi(int64_t a) { const double x = glean_d(a); return x != x ? 0 : x >= 2147483648.0 ? INT32_MAX : x <= -2147483648.0 ? INT32_MIN : (int32_t)x; }
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_dtol(int64_t a) { const double x = glean_d(a); return x != x ? 0 : x >= 9223372036854775808.0 ? INT64_MAX : x <= -9223372036854775808.0 ? INT64_MIN : (int64_t)x; }
 #endif
 "
 
 def headWhole64 : String := "#ifndef GLEAN_SAID_WHOLE64
 #define GLEAN_SAID_WHOLE64
 /* pure-integer 64-bit exact intrinsics (0-float, 0-FMA, 0-libm, hardware __umul64hi on CUDA, __uint128_t on 64-bit CPU, exact 32-bit split on wasm32) */
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_addl(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_subl(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_mull(int64_t a, int64_t b) { return (int64_t)((uint64_t)a * (uint64_t)b); }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_shll(int64_t a, int64_t s) { return (int64_t)((uint64_t)a << (s & 63)); }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_shrl(int64_t a, int64_t s) { return (int64_t)((uint64_t)a >> (s & 63)); }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_mulhi64(int64_t a, int64_t b) {
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_addl(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_subl(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_mull(int64_t a, int64_t b) { return (int64_t)((uint64_t)a * (uint64_t)b); }
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_shll(int64_t a, int64_t s) { return (int64_t)((uint64_t)a << (s & 63)); }
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_shrl(int64_t a, int64_t s) { return (int64_t)((uint64_t)a >> (s & 63)); }
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_mulhi64(int64_t a, int64_t b) {
     const uint64_t ua = (uint64_t)a, ub = (uint64_t)b;
 #if defined(__CUDA_ARCH__)
     return (int64_t)__umul64hi(ua, ub);
-#elif defined(__SIZEOF_INT128__) && !defined(__wasm32__)
+#elif defined(__SIZEOF_INT128__) && !defined(__wasm32__) && !(defined(_MSC_VER) && !defined(__clang__))
     return (int64_t)(((unsigned __int128)ua * (unsigned __int128)ub) >> 64);
 #else
     const uint64_t a0 = (uint32_t)ua, a1 = ua >> 32, b0 = (uint32_t)ub, b1 = ub >> 32;
@@ -1652,12 +1732,12 @@ static inline __attribute__((unused)) GLEAN_HD int64_t glean_mulhi64(int64_t a, 
     return (int64_t)(p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32));
 #endif
 }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_mod_add(int64_t a, int64_t b, int64_t m) {
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_mod_add(int64_t a, int64_t b, int64_t m) {
     const uint64_t ua = (uint64_t)a, ub = (uint64_t)b, um = (uint64_t)m;
     const uint64_t wrap = (uint64_t)(ua >= (um - ub));
     return (int64_t)(ua + ub - (um & (UINT64_C(0) - wrap)));
 }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_mod_sub(int64_t a, int64_t b, int64_t m) {
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_mod_sub(int64_t a, int64_t b, int64_t m) {
     const uint64_t ua = (uint64_t)a, ub = (uint64_t)b, um = (uint64_t)m;
     const uint64_t borrow = (uint64_t)(ua < ub);
     return (int64_t)(ua - ub + (um & (UINT64_C(0) - borrow)));
@@ -1668,19 +1748,38 @@ static inline __attribute__((unused)) GLEAN_HD int64_t glean_mod_sub(int64_t a, 
 def headTrade : String := "#ifndef GLEAN_SAID_TRADE
 #define GLEAN_SAID_TRADE
 /* safe euclidean division/remainder (INT64_MIN UB-free) + exact power-of-two shift/mask trade */
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_ediv(int64_t a, int64_t m, int64_t *rem) {
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_ediv(int64_t a, int64_t m, int64_t *rem) {
     int64_t q = a / m, r = a % m;
     if (r < 0) { r += m; q -= 1; }
     *rem = r;
     return q;
 }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_ashr64(int64_t a, unsigned k) {
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_ashr64(int64_t a, unsigned k) {
     return a < 0 ? (int64_t)(~((~(uint64_t)a) >> k)) : (int64_t)((uint64_t)a >> k);
 }
+#if defined(_MSC_VER) && !defined(__clang__)
+static inline GLEAN_UNUSED int glean_add_ovf64_(int64_t a, int64_t b, int64_t *out) {
+    const uint64_t r = (uint64_t)a + (uint64_t)b;
+    *out = (int64_t)r;
+    return (b >= 0) ? ((int64_t)r < a) : ((int64_t)r > a);
+}
+static inline GLEAN_UNUSED int glean_mul_ovf64_(int64_t a, int64_t b, int64_t *out) {
+    *out = (int64_t)((uint64_t)a * (uint64_t)b);
+    if (a == 0 || b == 0) return 0;
+    if (a == -1 && b == INT64_MIN) return 1;
+    if (b == -1 && a == INT64_MIN) return 1;
+    return (*out / a) != b;
+}
+#define GLEAN_MUL_OVF(a, b, p) glean_mul_ovf64_((a), (b), (p))
+#define GLEAN_ADD_OVF(a, b, p) glean_add_ovf64_((a), (b), (p))
+#else
+#define GLEAN_MUL_OVF(a, b, p) __builtin_mul_overflow((a), (b), (p))
+#define GLEAN_ADD_OVF(a, b, p) __builtin_add_overflow((a), (b), (p))
+#endif
 #define GLEAN_TRADE_BODY(A, a, qa, r, m, B, b, qb, s, n) do { \\
     int64_t p_, q_; \\
-    glean_true(!__builtin_mul_overflow((qa), (n), &p_) && !__builtin_add_overflow(p_, (s), &p_) && p_ == (A)p_); \\
-    glean_true(!__builtin_mul_overflow((qb), (m), &q_) && !__builtin_add_overflow(q_, (r), &q_) && q_ == (B)q_); \\
+    glean_true(!GLEAN_MUL_OVF((qa), (n), &p_) && !GLEAN_ADD_OVF(p_, (s), &p_) && p_ == (A)p_); \\
+    glean_true(!GLEAN_MUL_OVF((qb), (m), &q_) && !GLEAN_ADD_OVF(q_, (r), &q_) && q_ == (B)q_); \\
     p_ = (int64_t)((uint64_t)(qa) * (uint64_t)(n) + (uint64_t)(s)); \\
     q_ = (int64_t)((uint64_t)(qb) * (uint64_t)(m) + (uint64_t)(r)); \\
     (a) = (A)p_; (b) = (B)q_; } while (0)
@@ -1710,13 +1809,13 @@ static inline __attribute__((unused)) GLEAN_HD int64_t glean_ashr64(int64_t a, u
     GLEAN_TRADE_BODY(A, a, qa_, r_, m_, B, b, qb_, s_, n_); } while (0)
 #define GLEAN_TRADE_BODY_FA(A, a, qa, r, m, B, b, qb, s, n) do { \\
     int64_t p_, q_; \\
-    glean_true(!__builtin_mul_overflow((qb), (m), &q_) && !__builtin_add_overflow(q_, (r), &q_) && q_ == (B)q_); \\
+    glean_true(!GLEAN_MUL_OVF((qb), (m), &q_) && !GLEAN_ADD_OVF(q_, (r), &q_) && q_ == (B)q_); \\
     p_ = (int64_t)((uint64_t)(qa) * (uint64_t)(n) + (uint64_t)(s)); \\
     q_ = (int64_t)((uint64_t)(qb) * (uint64_t)(m) + (uint64_t)(r)); \\
     (a) = (A)p_; (b) = (B)q_; } while (0)
 #define GLEAN_TRADE_BODY_FB(A, a, qa, r, m, B, b, qb, s, n) do { \\
     int64_t p_, q_; \\
-    glean_true(!__builtin_mul_overflow((qa), (n), &p_) && !__builtin_add_overflow(p_, (s), &p_) && p_ == (A)p_); \\
+    glean_true(!GLEAN_MUL_OVF((qa), (n), &p_) && !GLEAN_ADD_OVF(p_, (s), &p_) && p_ == (A)p_); \\
     p_ = (int64_t)((uint64_t)(qa) * (uint64_t)(n) + (uint64_t)(s)); \\
     q_ = (int64_t)((uint64_t)(qb) * (uint64_t)(m) + (uint64_t)(r)); \\
     (a) = (A)p_; (b) = (B)q_; } while (0)
@@ -1787,12 +1886,12 @@ static inline __attribute__((unused)) GLEAN_HD int64_t glean_ashr64(int64_t a, u
 def headBarrett : String := "#ifndef GLEAN_SAID_BARRETT
 #define GLEAN_SAID_BARRETT
 /* division-free 64-bit barrett modulo (proved exact by glean.barrett_mod_exact; clears OV7_BN_HOT_NONPOW2_MOD) */
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_bmod64(int64_t x, uint64_t m, uint64_t mu) {
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_bmod64(int64_t x, uint64_t m, uint64_t mu) {
     const uint64_t neg = (uint64_t)(x < 0);
     const uint64_t ax = neg ? (0u - (uint64_t)x) : (uint64_t)x;
 #if defined(__CUDA_ARCH__)
     const uint64_t q = __umul64hi(ax, mu);
-#elif defined(__SIZEOF_INT128__) && !defined(__wasm32__)
+#elif defined(__SIZEOF_INT128__) && !defined(__wasm32__) && !(defined(_MSC_VER) && !defined(__clang__))
     const uint64_t q = (uint64_t)(((unsigned __int128)ax * (unsigned __int128)mu) >> 64);
 #else
     const uint64_t a0 = (uint32_t)ax, a1 = ax >> 32, b0 = (uint32_t)mu, b1 = mu >> 32;
@@ -1805,7 +1904,7 @@ static inline __attribute__((unused)) GLEAN_HD int64_t glean_bmod64(int64_t x, u
     return neg ? -(int64_t)r : (int64_t)r;
 }
 /* division-free non-power-of-two ring wrap (eliminates hardware `%` in Reg.change under --opt) */
-static inline __attribute__((unused)) GLEAN_HD int32_t glean_round_barrett(int32_t v, int64_t e, int32_t lo, int32_t m, uint64_t mu) {
+static inline GLEAN_UNUSED GLEAN_HD int32_t glean_round_barrett(int32_t v, int64_t e, int32_t lo, int32_t m, uint64_t mu) {
     int64_t s = (int64_t)v + glean_bmod64(e, (uint64_t)(uint32_t)m, mu);
     s -= (int64_t)m & -(int64_t)(s >= (int64_t)lo + (int64_t)m);
     s += (int64_t)m & -(int64_t)(s < (int64_t)lo);
@@ -1817,7 +1916,7 @@ static inline __attribute__((unused)) GLEAN_HD int32_t glean_round_barrett(int32
 def headBitOps : String := "#ifndef GLEAN_SAID_BITOPS
 #define GLEAN_SAID_BITOPS
 /* freestanding exact integer bit-ops (0-libm, 0-import wasm32, single-insn PTX SHF/CLZ on CUDA) */
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_rotl32(int64_t a, int64_t r) {
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_rotl32(int64_t a, int64_t r) {
     const uint32_t x = (uint32_t)a, s = (uint32_t)r & 31u;
 #ifdef __CUDA_ARCH__
     return (int64_t)(uint64_t)__funnelshift_l(x, x, s);
@@ -1825,7 +1924,7 @@ static inline __attribute__((unused)) GLEAN_HD int64_t glean_rotl32(int64_t a, i
     return (int64_t)(uint64_t)((x << s) | (x >> ((32u - s) & 31u)));
 #endif
 }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_rotr32(int64_t a, int64_t r) {
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_rotr32(int64_t a, int64_t r) {
     const uint32_t x = (uint32_t)a, s = (uint32_t)r & 31u;
 #ifdef __CUDA_ARCH__
     return (int64_t)(uint64_t)__funnelshift_r(x, x, s);
@@ -1833,7 +1932,7 @@ static inline __attribute__((unused)) GLEAN_HD int64_t glean_rotr32(int64_t a, i
     return (int64_t)(uint64_t)((x >> s) | (x << ((32u - s) & 31u)));
 #endif
 }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_rotl64(int64_t a, int64_t r) {
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_rotl64(int64_t a, int64_t r) {
     const uint64_t x = (uint64_t)a; const uint32_t s = (uint32_t)r & 63u;
 #ifdef __CUDA_ARCH__
     const uint32_t lo = (uint32_t)x, hi = (uint32_t)(x >> 32);
@@ -1845,7 +1944,7 @@ static inline __attribute__((unused)) GLEAN_HD int64_t glean_rotl64(int64_t a, i
     return (int64_t)((x << s) | (x >> ((64u - s) & 63u)));
 #endif
 }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_rotr64(int64_t a, int64_t r) {
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_rotr64(int64_t a, int64_t r) {
     const uint64_t x = (uint64_t)a; const uint32_t s = (uint32_t)r & 63u;
 #ifdef __CUDA_ARCH__
     const uint32_t lo = (uint32_t)x, hi = (uint32_t)(x >> 32);
@@ -1857,53 +1956,29 @@ static inline __attribute__((unused)) GLEAN_HD int64_t glean_rotr64(int64_t a, i
     return (int64_t)((x >> s) | (x << ((64u - s) & 63u)));
 #endif
 }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_clz32(int64_t a) {
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_clz32(int64_t a) {
     const uint32_t x = (uint32_t)a;
-#ifdef __CUDA_ARCH__
-    return (int64_t)__clz((int)x);
-#else
-    return x == 0u ? 32 : (int64_t)__builtin_clz(x);
-#endif
+    return x == 0u ? 32 : (int64_t)GLEAN_CLZ32(x);
 }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_clz64(int64_t a) {
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_clz64(int64_t a) {
     const uint64_t x = (uint64_t)a;
-#ifdef __CUDA_ARCH__
-    return (int64_t)__clzll((long long)x);
-#else
-    return x == 0ULL ? 64 : (int64_t)__builtin_clzll(x);
-#endif
+    return x == 0ULL ? 64 : (int64_t)GLEAN_CLZ64(x);
 }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_ctz32(int64_t a) {
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_ctz32(int64_t a) {
     const uint32_t x = (uint32_t)a;
-#ifdef __CUDA_ARCH__
-    return (int64_t)__clz((int)__brev(x));
-#else
-    return x == 0u ? 32 : (int64_t)__builtin_ctz(x);
-#endif
+    return x == 0u ? 32 : (int64_t)GLEAN_CTZ32(x);
 }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_ctz64(int64_t a) {
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_ctz64(int64_t a) {
     const uint64_t x = (uint64_t)a;
-#ifdef __CUDA_ARCH__
-    return (int64_t)__clzll((long long)__brevll(x));
-#else
-    return x == 0ULL ? 64 : (int64_t)__builtin_ctzll(x);
-#endif
+    return x == 0ULL ? 64 : (int64_t)GLEAN_CTZ64(x);
 }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_popc32(int64_t a) {
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_popc32(int64_t a) {
     const uint32_t x = (uint32_t)a;
-#ifdef __CUDA_ARCH__
-    return (int64_t)__popc(x);
-#else
-    return (int64_t)__builtin_popcount(x);
-#endif
+    return (int64_t)GLEAN_POPC32(x);
 }
-static inline __attribute__((unused)) GLEAN_HD int64_t glean_popc64(int64_t a) {
+static inline GLEAN_UNUSED GLEAN_HD int64_t glean_popc64(int64_t a) {
     const uint64_t x = (uint64_t)a;
-#ifdef __CUDA_ARCH__
-    return (int64_t)__popcll(x);
-#else
-    return (int64_t)__builtin_popcountll(x);
-#endif
+    return (int64_t)GLEAN_POPC64(x);
 }
 #endif
 "
@@ -1911,7 +1986,7 @@ static inline __attribute__((unused)) GLEAN_HD int64_t glean_popc64(int64_t a) {
 def headLop3 : String := "#ifndef GLEAN_SAID_LOP3
 #define GLEAN_SAID_LOP3
 /* proof-carrying PTX lop3.b32 3-input boolean fusion (kernel-proved in glean.opt: lop3_mux_exact, lop3_and_xor_exact, lop3_xor_and_exact, lop3_maj3_exact, lop3_chi_exact, lop3_xor3_exact) */
-static inline __attribute__((unused)) GLEAN_HD uint32_t glean_lop3_u32(uint32_t a, uint32_t b, uint32_t c, uint32_t imm) {
+static inline GLEAN_UNUSED GLEAN_HD uint32_t glean_lop3_u32(uint32_t a, uint32_t b, uint32_t c, uint32_t imm) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     uint32_t r = 0u;
     switch (imm & 0xFFu) {
@@ -1958,7 +2033,7 @@ def headCudaVec : String := "#ifndef GLEAN_SAID_CUDA_VEC
 #define GLEAN_SAID_CUDA_VEC
 /* coalesced 128-bit shared N4 load (LDG.E.128 on sm_75+/sm_86, 0 LDGSTS) & warp-shuffle butterfly (__shfl_xor_sync) */
 typedef struct { uint32_t x, y, z, w; } glean_u32x4;
-static inline __attribute__((unused)) GLEAN_HD glean_u32x4 glean_ldg128_u32x4(const uint32_t *GLEAN_RESTRICT p) {
+static inline GLEAN_UNUSED GLEAN_HD glean_u32x4 glean_ldg128_u32x4(const uint32_t *GLEAN_RESTRICT p) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     const uint4 v = __ldg((const uint4 *)p);
     glean_u32x4 r; r.x = v.x; r.y = v.y; r.z = v.z; r.w = v.w; return r;
@@ -1971,7 +2046,7 @@ static inline __attribute__((unused)) GLEAN_HD glean_u32x4 glean_ldg128_u32x4(co
     return r;
 #endif
 }
-static inline __attribute__((unused)) GLEAN_HD int32_t glean_shfl_xor_i32(int32_t v, int32_t lane_mask) {
+static inline GLEAN_UNUSED GLEAN_HD int32_t glean_shfl_xor_i32(int32_t v, int32_t lane_mask) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     return __shfl_xor_sync(0xffffffffu, v, lane_mask, 32);
 #else

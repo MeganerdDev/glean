@@ -59,7 +59,11 @@
 #include <unistd.h>
 #endif
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#define TOOL static
+#else
 #define TOOL static __attribute__((unused))
+#endif
 #define ARGV(...) ((char *[]){__VA_ARGS__, NULL})
 
 // ---------------------------------------------------------------- text

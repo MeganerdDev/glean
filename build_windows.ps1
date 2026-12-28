@@ -110,8 +110,8 @@ if ($LASTEXITCODE -ne 0) { throw "glean.exe --glean-version failed (exit code $L
 Write-Host "[glean] Native Win64 toolchain ready: $gleanExe" -ForegroundColor Green
 
 if ($WithTools) {
-    Write-Host "[glean] Building auxiliary Win64 tools (editor.exe, alone.exe, install.exe)..." -ForegroundColor Cyan
-    foreach ($toolName in @("editor", "alone", "install")) {
+    Write-Host "[glean] Building auxiliary Win64 tools (editor.exe, alone.exe, install.exe, paper.exe)..." -ForegroundColor Cyan
+    foreach ($toolName in @("editor", "alone", "install", "paper")) {
         $tOut = ".build\tools\$toolName.exe"
         $global:LASTEXITCODE = 0
         if ($ccKind -eq "zig") {
