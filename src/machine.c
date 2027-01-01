@@ -1343,10 +1343,184 @@ static void compile_step(Builder *b, const Step *s) {
     b->next_reg = saved;
 }
 
+static uint64_t ao_r44_peephole_eliminated = 0;
+
+static int ao_r44_is_act1_op(uint8_t op) {
+    return op == OP_ACT1_U32 || op == OP_ACT1_I32 || op == OP_ACT1_64;
+}
+
+static int ao_r44_act1_cancel(const VmOp *a, const VmOp *b) {
+    if (a->op != b->op || !ao_r44_is_act1_op(a->op)) return 0;
+    if (a->u.reg != b->u.reg || a->src1 != b->src1) return 0;
+    if (a->aux == TURN && b->aux == TURN) return 1;
+    if (a->src2 != b->src2) return 0;
+    if (a->aux == FLIP && b->aux == FLIP) return 1;
+    if ((a->aux == ADD && b->aux == SUB) || (a->aux == SUB && b->aux == ADD)) return 1;
+    return 0;
+}
+
+static int ao_r44_is_zero_id_imm(const VmOp *o) {
+    if (o->dst != o->src1 || o->u.imm != 0) return 0;
+    switch (o->op) {
+    case OP_ADD_WK: case OP_ADD_IK: case OP_ADD_UK:
+    case OP_SUB_WK: case OP_SUB_IK: case OP_SUB_UK:
+    case OP_BXOR_K: case OP_BOR_K:
+    case OP_SHL_WK: case OP_SHL_IK: case OP_SHL_UK:
+    case OP_SHR_LK: case OP_SHR_WK: case OP_SHR_IK: case OP_SHR_UK:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int ao_r44_has_rel_jmp(uint8_t op) {
+    switch (op) {
+    case OP_JMP: case OP_JZ: case OP_JNZ:
+    case OP_FOR_UP_INIT: case OP_FOR_UP_NEXT:
+    case OP_FOR_DN_INIT: case OP_FOR_DN_NEXT:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* R44 Verified EqSat Peephole Pass on flat VmProg (jump-safe & bounds-safe) */
+static size_t ao_r44_peephole_vmprog(VmOp *ops, size_t len) {
+    if (len < 2u || len > 65536u) return len;
+    uint8_t *is_tgt = calloc(len + 1u, 1u);
+    uint8_t *dead = calloc(len, 1u);
+    size_t *remap = malloc((len + 1u) * sizeof *remap);
+    if (!is_tgt || !dead || !remap) {
+        free(is_tgt); free(dead); free(remap);
+        return len;
+    }
+
+    /* Mark every incoming branch target so redex cancellation never crosses a BB boundary */
+    for (size_t i = 0; i < len; i++) {
+        const VmOp *o = &ops[i];
+        if (ao_r44_has_rel_jmp(o->op)) {
+            int64_t t = (int64_t)(i + 1u) + o->u.simm;
+            if (t >= 0 && (size_t)t <= len) is_tgt[(size_t)t] = 1u;
+        } else if (o->op == OP_ONCE_OUT_CHK || o->op == OP_ONCE_IN_CHK) {
+            const OnceDesc *d = o->u.ptr;
+            int64_t t = (int64_t)(i + 1u) + d->jump_off;
+            if (t >= 0 && (size_t)t <= len) is_tgt[(size_t)t] = 1u;
+        } else if (o->op == OP_ONCE_IN_ELSE) {
+            const OnceDesc *d = o->u.ptr;
+            int64_t t = (int64_t)(i + 1u) + d->else_jump_off;
+            if (t >= 0 && (size_t)t <= len) is_tgt[(size_t)t] = 1u;
+        }
+    }
+
+    int changed = 1;
+    while (changed) {
+        changed = 0;
+        size_t prev = (size_t)-1;
+        for (size_t i = 0; i < len; i++) {
+            if (dead[i]) continue;
+            if (is_tgt[i]) prev = (size_t)-1;
+            VmOp *cur = &ops[i];
+            if (cur->op == OP_HALT) { prev = (size_t)-1; continue; }
+
+            /* 1. Single-op algebraic identities (zero bounds/side effects) */
+            if ((cur->op == OP_MOV && cur->dst == cur->src1) || ao_r44_is_zero_id_imm(cur)) {
+                dead[i] = 1u;
+                changed = 1;
+                continue;
+            }
+
+            /* 2. Adjacent intra-block reversible cancellations & additive fusion */
+            if (prev != (size_t)-1 && !is_tgt[i]) {
+                VmOp *p = &ops[prev];
+                if (p->op == OP_BXOR_K && cur->op == OP_BXOR_K &&
+                    p->dst == p->src1 && cur->dst == cur->src1 &&
+                    p->dst == cur->dst && p->u.imm == cur->u.imm) {
+                    dead[prev] = 1u; dead[i] = 1u;
+                    prev = (size_t)-1; changed = 1; continue;
+                }
+                if (((p->op == OP_NEG_W && cur->op == OP_NEG_W) ||
+                     (p->op == OP_INV_W && cur->op == OP_INV_W)) &&
+                    p->dst == p->src1 && cur->dst == cur->src1 && p->dst == cur->dst) {
+                    dead[prev] = 1u; dead[i] = 1u;
+                    prev = (size_t)-1; changed = 1; continue;
+                }
+                if (p->op == OP_ADD_WK && cur->op == OP_ADD_WK &&
+                    p->dst == p->src1 && cur->dst == cur->src1 && p->dst == cur->dst) {
+                    p->u.imm += cur->u.imm;
+                    dead[i] = 1u;
+                    if (p->u.imm == 0) { dead[prev] = 1u; prev = (size_t)-1; }
+                    changed = 1; continue;
+                }
+                /* Bounds-safe reversible ACT1 cancellation when index is proven in-bounds
+                 * by an earlier MOVK in the same straight-line block with imm < r->dim[0] */
+                if (ao_r44_act1_cancel(p, cur)) {
+                    const Reg *r = p->u.reg;
+                    if (r && r->own && r->whole && r->dims == 1) {
+                        int safe_ix = 0;
+                        for (size_t k = prev; k > 0; ) {
+                            k--;
+                            if (dead[k]) continue;
+                            const VmOp *q = &ops[k];
+                            if (q->op == OP_MOVK && q->dst == p->src1) {
+                                if (q->u.imm < r->dim[0]) safe_ix = 1;
+                                break;
+                            }
+                            if (is_tgt[k]) break;
+                            if (q->dst == p->src1 && q->op != OP_JMP && q->op != OP_JZ && q->op != OP_JNZ) break;
+                        }
+                        if (safe_ix) {
+                            dead[prev] = 1u; dead[i] = 1u;
+                            prev = (size_t)-1; changed = 1; continue;
+                        }
+                    }
+                }
+            }
+            prev = i;
+        }
+    }
+
+    size_t nlen = 0;
+    for (size_t i = 0; i < len; i++) {
+        remap[i] = nlen;
+        if (!dead[i]) nlen++;
+    }
+    remap[len] = nlen;
+
+    if (nlen < len) {
+        ao_r44_peephole_eliminated += (uint64_t)(len - nlen);
+        /* Remap all jump offsets before compacting */
+        for (size_t i = 0; i < len; i++) {
+            if (dead[i]) continue;
+            VmOp *o = &ops[i];
+            size_t ni = remap[i];
+            if (ao_r44_has_rel_jmp(o->op)) {
+                size_t old_t = (size_t)((int64_t)(i + 1u) + o->u.simm);
+                o->u.simm = (int64_t)remap[old_t] - (int64_t)(ni + 1u);
+            } else if (o->op == OP_ONCE_OUT_CHK || o->op == OP_ONCE_IN_CHK) {
+                OnceDesc *d = o->u.ptr;
+                size_t old_t = (size_t)((int64_t)(i + 1u) + d->jump_off);
+                d->jump_off = (int64_t)remap[old_t] - (int64_t)(ni + 1u);
+            } else if (o->op == OP_ONCE_IN_ELSE) {
+                OnceDesc *d = o->u.ptr;
+                size_t old_t = (size_t)((int64_t)(i + 1u) + d->else_jump_off);
+                d->else_jump_off = (int64_t)remap[old_t] - (int64_t)(ni + 1u);
+            }
+        }
+        size_t w = 0;
+        for (size_t i = 0; i < len; i++) {
+            if (!dead[i]) ops[w++] = ops[i];
+        }
+    }
+
+    free(is_tgt); free(dead); free(remap);
+    return nlen;
+}
+
 static VmProg *compile_step_prog(const Step *root, int base_slots) {
     Builder b = {.next_reg = base_slots, .max_regs = base_slots};
     compile_step(&b, root);
     emit(&b, (VmOp){.op = OP_HALT});
+    b.len = ao_r44_peephole_vmprog(b.ops, b.len);
     VmProg *p = vm_alloc(sizeof *p);
     p->ops = b.ops; p->len = b.len; p->max_regs = b.max_regs;
     return p;
@@ -1356,6 +1530,7 @@ static VmProg *compile_expr_prog(const Node *root, int base_slots) {
     Builder b = {.next_reg = base_slots, .max_regs = base_slots};
     const uint16_t res = compile_expr(&b, root, -1);
     emit(&b, (VmOp){.op = OP_HALT, .dst = res});
+    b.len = ao_r44_peephole_vmprog(b.ops, b.len);
     VmProg *p = vm_alloc(sizeof *p);
     p->ops = b.ops; p->len = b.len; p->max_regs = b.max_regs;
     return p;
