@@ -1361,12 +1361,14 @@ static int ao_r44_act1_cancel(const VmOp *a, const VmOp *b) {
 
 static int ao_r44_is_zero_id_imm(const VmOp *o) {
     if (o->dst != o->src1 || o->u.imm != 0) return 0;
+    /* Only full 64-bit ops are true identities with imm == 0;
+     * 32-bit *_IK / *_UK ops narrow via I()/U() and modify upper 32 bits! */
     switch (o->op) {
-    case OP_ADD_WK: case OP_ADD_IK: case OP_ADD_UK:
-    case OP_SUB_WK: case OP_SUB_IK: case OP_SUB_UK:
+    case OP_ADD_WK:
+    case OP_SUB_WK:
     case OP_BXOR_K: case OP_BOR_K:
-    case OP_SHL_WK: case OP_SHL_IK: case OP_SHL_UK:
-    case OP_SHR_LK: case OP_SHR_WK: case OP_SHR_IK: case OP_SHR_UK:
+    case OP_SHL_WK:
+    case OP_SHR_LK: case OP_SHR_WK:
         return 1;
     default:
         return 0;
@@ -1453,7 +1455,7 @@ static size_t ao_r44_peephole_vmprog(VmOp *ops, size_t len) {
                 }
                 /* Bounds-safe reversible ACT1 cancellation when index is proven in-bounds
                  * by an earlier MOVK in the same straight-line block with imm < r->dim[0] */
-                if (ao_r44_act1_cancel(p, cur)) {
+                if (ao_r44_act1_cancel(p, cur) && !is_tgt[prev]) {
                     const Reg *r = p->u.reg;
                     if (r && r->own && r->whole && r->dims == 1) {
                         int safe_ix = 0;
@@ -1465,8 +1467,12 @@ static size_t ao_r44_peephole_vmprog(VmOp *ops, size_t len) {
                                 if (q->u.imm < r->dim[0]) safe_ix = 1;
                                 break;
                             }
-                            if (is_tgt[k]) break;
-                            if (q->dst == p->src1 && q->op != OP_JMP && q->op != OP_JZ && q->op != OP_JNZ) break;
+                            if (is_tgt[k] || ao_r44_has_rel_jmp(q->op) ||
+                                q->op == OP_ONCE_OUT_CHK || q->op == OP_ONCE_IN_CHK ||
+                                q->op == OP_ONCE_IN_ELSE || q->op == OP_HALT) break;
+                            if (q->op == OP_LEND_ZERO &&
+                                p->src1 >= q->src1 && p->src1 < (uint32_t)q->src1 + (uint32_t)q->src2) break;
+                            if (q->dst == p->src1) break;
                         }
                         if (safe_ix) {
                             dead[prev] = 1u; dead[i] = 1u;
@@ -1494,16 +1500,22 @@ static size_t ao_r44_peephole_vmprog(VmOp *ops, size_t len) {
             VmOp *o = &ops[i];
             size_t ni = remap[i];
             if (ao_r44_has_rel_jmp(o->op)) {
-                size_t old_t = (size_t)((int64_t)(i + 1u) + o->u.simm);
-                o->u.simm = (int64_t)remap[old_t] - (int64_t)(ni + 1u);
+                int64_t old_t = (int64_t)(i + 1u) + o->u.simm;
+                if (old_t >= 0 && (size_t)old_t <= len) {
+                    o->u.simm = (int64_t)remap[(size_t)old_t] - (int64_t)(ni + 1u);
+                }
             } else if (o->op == OP_ONCE_OUT_CHK || o->op == OP_ONCE_IN_CHK) {
                 OnceDesc *d = o->u.ptr;
-                size_t old_t = (size_t)((int64_t)(i + 1u) + d->jump_off);
-                d->jump_off = (int64_t)remap[old_t] - (int64_t)(ni + 1u);
+                int64_t old_t = (int64_t)(i + 1u) + d->jump_off;
+                if (old_t >= 0 && (size_t)old_t <= len) {
+                    d->jump_off = (int64_t)remap[(size_t)old_t] - (int64_t)(ni + 1u);
+                }
             } else if (o->op == OP_ONCE_IN_ELSE) {
                 OnceDesc *d = o->u.ptr;
-                size_t old_t = (size_t)((int64_t)(i + 1u) + d->else_jump_off);
-                d->else_jump_off = (int64_t)remap[old_t] - (int64_t)(ni + 1u);
+                int64_t old_t = (int64_t)(i + 1u) + d->else_jump_off;
+                if (old_t >= 0 && (size_t)old_t <= len) {
+                    d->else_jump_off = (int64_t)remap[(size_t)old_t] - (int64_t)(ni + 1u);
+                }
             }
         }
         size_t w = 0;
