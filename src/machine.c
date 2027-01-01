@@ -1419,8 +1419,10 @@ static size_t ao_r44_peephole_vmprog(VmOp *ops, size_t len) {
         changed = 0;
         size_t prev = (size_t)-1;
         for (size_t i = 0; i < len; i++) {
-            if (dead[i]) continue;
+            /* MUST reset prev at jump targets BEFORE skipping dead[i],
+             * otherwise Pass 2+ can fuse/cancel ops across a dead jump target! */
             if (is_tgt[i]) prev = (size_t)-1;
+            if (dead[i]) continue;
             VmOp *cur = &ops[i];
             if (cur->op == OP_HALT) { prev = (size_t)-1; continue; }
 
@@ -1461,13 +1463,14 @@ static size_t ao_r44_peephole_vmprog(VmOp *ops, size_t len) {
                         int safe_ix = 0;
                         for (size_t k = prev; k > 0; ) {
                             k--;
+                            if (is_tgt[k]) break;
                             if (dead[k]) continue;
                             const VmOp *q = &ops[k];
                             if (q->op == OP_MOVK && q->dst == p->src1) {
                                 if (q->u.imm < r->dim[0]) safe_ix = 1;
                                 break;
                             }
-                            if (is_tgt[k] || ao_r44_has_rel_jmp(q->op) ||
+                            if (ao_r44_has_rel_jmp(q->op) ||
                                 q->op == OP_ONCE_OUT_CHK || q->op == OP_ONCE_IN_CHK ||
                                 q->op == OP_ONCE_IN_ELSE || q->op == OP_HALT) break;
                             if (q->op == OP_LEND_ZERO &&
