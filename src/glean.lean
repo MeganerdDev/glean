@@ -1,5 +1,6 @@
 import Lean.Elab.Frontend
 import Std.Data.HashMap
+import Std.Sync.Mutex
 import model
 import history
 import worker
@@ -379,15 +380,18 @@ private def canonicalImportKey (isModule : Bool) (imps : Array Import) : ImportK
   let sorted := entries.mergeSort (fun a b => entryLt a b || a == b)
   (isModule, dedupSorted sorted)
 
-private def readInput (file : String) (compile : Bool) : IO Input := do
+private def parseInputText (file source : String) (compile : Bool) : IO Input := do
   let name ← if compile then moduleNameOfFileName file none else moduleFor file
-  let source ← IO.FS.readFile file
   let ctx := Parser.mkInputContext source file
   let (stx, pos, log) ← Parser.parseHeader ctx
   let key := String.Pos.Raw.extract ctx.inputString 0 (stx.raw.getTailPos?.getD pos.pos)
   let imps := Elab.HeaderSyntax.imports stx
   let importKey := canonicalImportKey (Elab.HeaderSyntax.isModule stx) imps
   return { file, name, source, key, importKey, headerStx := stx.raw, imports := imps, valid := !log.hasErrors }
+
+private def readInput (file : String) (compile : Bool) : IO Input := do
+  let source ← IO.FS.readFile file
+  parseInputText file source compile
 
 -- Extensions register in the process. A saved environment from a different
 -- import set may have fewer extension slots than the current registry.
@@ -833,6 +837,9 @@ private def isLawCacheHit (outPath sealPath stampPath : System.FilePath)
   if !(← stampPath.pathExists) then return false
   try
     let stored ← IO.FS.readFile stampPath
+    -- Fast-fail before reading/hashing large .inc/.seal files when source, binary, or flags changed.
+    let expectedPrefix := s!"glean_stamp_v1|{inputSig}|"
+    if !stored.startsWith expectedPrefix then return false
     let incDigest := digestBytes (← IO.FS.readBinFile outPath)
     let sealDigest ← if withSeal then
         pure (digestBytes (← IO.FS.readBinFile sealPath))
@@ -842,12 +849,35 @@ private def isLawCacheHit (outPath sealPath stampPath : System.FilePath)
   catch _ =>
     return false
 
+private def pickDominantValidInput (planArr : Array (Input × String)) : Option Input := Id.run do
+  let mut counts : List (ImportKey × Nat × Input) := []
+  for (inp, _) in planArr do
+    if inp.valid then
+      let mut found := false
+      let mut updated : List (ImportKey × Nat × Input) := []
+      for (k, n, rep) in counts do
+        if k == inp.importKey then
+          updated := (k, n + 1, rep) :: updated
+          found := true
+        else
+          updated := (k, n, rep) :: updated
+      if !found then
+        updated := (inp.importKey, 1, inp) :: updated
+      counts := updated
+  let mut best : Option (Nat × Input) := none
+  for (_, n, rep) in counts do
+    match best with
+    | none => best := some (n, rep)
+    | some (bn, _) => if n > bn then best := some (n, rep)
+  return best.map (·.2)
+
 /-- Check and emit C (and optionally CUDA & JSON seals) for a batch of `.lean` law files
-    while loading `import glean.speak` only once on the first file, elaborating all remaining
-    files in a work-stealing `IO.asTask` pool, and serializing only the final `< 1 ms` file
-    writes on the main thread so process-global `setenv` never races across workers.
+    while loading the dominant `import` header snapshot once, elaborating all dirty files
+    in a work-stealing `IO.asTask` pool, pipelining C/CUDA emission under a fine-grained
+    `Std.Mutex` (eliminating env-var races and post-barrier serial stalls while dropping
+    each finished snapshot immediately), and running output hashing + atomic rename in parallel.
     With `--if-changed`, clean files whose `.inc`, optional seal, and `.glean_stamp` match
-    content/binary/flag digests are skipped without elaborating. -/
+    content/binary/flag digests are skipped in parallel without elaborating. -/
 def lawBatch (outDir : System.FilePath) (cfg : LawBatchConfig) : IO UInt32 := do
   if cfg.files.isEmpty then throw <| IO.userError "supply at least one law file"
   let effectiveSealDir : System.FilePath :=
@@ -864,8 +894,8 @@ def lawBatch (outDir : System.FilePath) (cfg : LawBatchConfig) : IO UInt32 := do
   let effectiveOcc := cfg.cudaOcc || !prevOcc.isEmpty
   let binFp ← gleanBinaryFingerprint
   let flagSig := lawBatchFlagSig cfg effectiveOpt effectiveCuda effectiveOcc optVault exportIr
-  let mut dirtyItems : Array (String × String) := #[]
-  for file in cfg.files do
+  let filesArr := cfg.files.toArray
+  let checkDirtyOne (file : String) : IO (Option (String × String × String)) := do
     let srcBytes ← IO.FS.readBinFile file
     let inputSig := s!"{digestBytes srcBytes}|{binFp}|{flagSig}"
     if cfg.ifChanged then
@@ -874,8 +904,35 @@ def lawBatch (outDir : System.FilePath) (cfg : LawBatchConfig) : IO UInt32 := do
       let sealPath := effectiveSealDir / (cfg.sealPrefix ++ stem ++ cfg.sealExt)
       let stampPath := outDir / ("." ++ stem ++ ".glean_stamp")
       if ← isLawCacheHit outPath sealPath stampPath cfg.withSeal inputSig then
-        continue
-    dirtyItems := dirtyItems.push (file, inputSig)
+        return none
+    let source ← match String.fromUTF8? srcBytes with
+      | some s => pure s
+      | none => IO.FS.readFile file
+    return some (file, source, inputSig)
+  let dirtyItems : Array (String × String × String) ←
+    if cfg.jobs > 1 && filesArr.size >= 4 then
+      let scanNext ← IO.mkRef (0 : Nat)
+      let scanOut ← IO.mkRef (Array.replicate filesArr.size (none : Option (String × String × String)))
+      let scanWorkers := min cfg.jobs filesArr.size
+      let mut tasks : Array (Task (Except IO.Error Unit)) := #[]
+      for _ in [:scanWorkers] do
+        let t ← IO.asTask do
+          repeat
+            let idx ← scanNext.modifyGet fun i => (i, i + 1)
+            if idx >= filesArr.size then break
+            let res ← checkDirtyOne filesArr[idx]!
+            if res.isSome then
+              scanOut.modify fun arr => arr.set! idx res
+        tasks := tasks.push t
+      for t in tasks do
+        IO.ofExcept t.get
+      pure ((← scanOut.get).filterMap id)
+    else
+      let mut acc : Array (String × String × String) := #[]
+      for file in filesArr do
+        if let some item ← checkDirtyOne file then
+          acc := acc.push item
+      pure acc
   if dirtyItems.isEmpty then
     return 0
   initSearchPath (← getBuildDir)
@@ -883,35 +940,65 @@ def lawBatch (outDir : System.FilePath) (cfg : LawBatchConfig) : IO UInt32 := do
   if cfg.withSeal then
     IO.FS.createDirAll effectiveSealDir
   let pid ← IO.Process.getPID
-  let planArr ← dirtyItems.mapM fun (file, inputSig) => do
-    let inp ← readInput file false
-    pure (inp, inputSig)
+  let planArr : Array (Input × String) ←
+    if cfg.jobs > 1 && dirtyItems.size >= 4 then
+      let parseNext ← IO.mkRef (0 : Nat)
+      let parseOut ← IO.mkRef (Array.replicate dirtyItems.size (none : Option (Input × String)))
+      let parseWorkers := min cfg.jobs dirtyItems.size
+      let mut tasks : Array (Task (Except IO.Error Unit)) := #[]
+      for _ in [:parseWorkers] do
+        let t ← IO.asTask do
+          repeat
+            let idx ← parseNext.modifyGet fun i => (i, i + 1)
+            if idx >= dirtyItems.size then break
+            let (file, source, inputSig) := dirtyItems[idx]!
+            let inp ← parseInputText file source false
+            parseOut.modify fun arr => arr.set! idx (some (inp, inputSig))
+        tasks := tasks.push t
+      for t in tasks do
+        IO.ofExcept t.get
+      pure ((← parseOut.get).filterMap id)
+    else
+      dirtyItems.mapM fun (file, source, inputSig) => do
+        let inp ← parseInputText file source false
+        pure (inp, inputSig)
   let opts := cfg.opts
   if cfg.optMode then setEnvVar "GLEAN_OPT" "1"
   if cfg.emitCuda then setEnvVar "GLEAN_CUDA" "1"
   if cfg.cudaOcc then setEnvVar "GLEAN_CUDA_OCC" "1"
   try
-    let emitOne (f : Input) (inputSig : String) (snap : InitialSnapshot) : IO Bool := do
-      let errors ← (toSnapshotTree snap).runAndReport opts
-      let some finalState := waitForFinalCmdState? snap
-        | return true
-      if errors then
-        return true
+    let emitMutex ← Std.Mutex.new ()
+    let emitOne (idx : Nat) (f : Input) (inputSig : String) (snap : InitialSnapshot) : IO Bool := do
       let stem := (System.FilePath.mk f.file).fileStem.getD "law"
+      let tag := s!"{pid}.{idx}"
       let outPath := outDir / (stem ++ ".inc")
-      let outTmp := outDir / (stem ++ ".inc.tmp." ++ toString pid)
+      let outTmp := outDir / (stem ++ ".inc.tmp." ++ tag)
       let sealPath := effectiveSealDir / (cfg.sealPrefix ++ stem ++ cfg.sealExt)
-      let sealTmp := effectiveSealDir / (cfg.sealPrefix ++ stem ++ cfg.sealExt ++ ".tmp." ++ toString pid)
+      let sealTmp := effectiveSealDir / (cfg.sealPrefix ++ stem ++ cfg.sealExt ++ ".tmp." ++ tag)
       let stampPath := outDir / ("." ++ stem ++ ".glean_stamp")
-      let stampTmp := outDir / ("." ++ stem ++ ".glean_stamp.tmp." ++ toString pid)
-      setEnvVar "GLEAN_OUT" outTmp.toString
-      setEnvVar "GLEAN_SEAL_OUT" (if cfg.withSeal then sealTmp.toString else "")
+      let stampTmp := outDir / ("." ++ stem ++ ".glean_stamp.tmp." ++ tag)
+      -- Serialize only diagnostic reporting + process-global env-var C/seal emission,
+      -- and ensure all temporary files are cleaned up on any exception path.
       try
-        try
-          unsafe runLawMain finalState.env opts
-        finally
-          setEnvVar "GLEAN_OUT" ""
-          setEnvVar "GLEAN_SEAL_OUT" ""
+        let emitFailed ← emitMutex.atomically (m := IO) do
+          let errors ← (toSnapshotTree snap).runAndReport opts
+          let some finalState := waitForFinalCmdState? snap
+            | return true
+          if errors then
+            return true
+          setEnvVar "GLEAN_OUT" outTmp.toString
+          setEnvVar "GLEAN_SEAL_OUT" (if cfg.withSeal then sealTmp.toString else "")
+          try
+            unsafe runLawMain finalState.env opts
+          finally
+            setEnvVar "GLEAN_OUT" ""
+            setEnvVar "GLEAN_SEAL_OUT" ""
+          return false
+        if emitFailed then
+          removeIfExists outTmp
+          if cfg.withSeal then removeIfExists sealTmp
+          return true
+        -- Hash outputs, write stamp, and atomically rename in parallel outside the mutex.
         let incDigest := digestBytes (← IO.FS.readBinFile outTmp)
         let sealDigest ← if cfg.withSeal then
             pure (digestBytes (← IO.FS.readBinFile sealTmp))
@@ -930,19 +1017,19 @@ def lawBatch (outDir : System.FilePath) (cfg : LawBatchConfig) : IO UInt32 := do
       return false
     if planArr.isEmpty then
       return 0
-    let (first, _) := planArr[0]!
-    let mut failed := false
-    if cfg.jobs > 1 && planArr.size >= 2 && first.valid then
-      -- Warm the shared post-import header snapshot ONCE using only the header slice (~200 ms),
-      -- then elaborate ALL dirty law files (including the first!) in parallel via work-stealing tasks.
-      let hdrSnap ← check first.file first.key first.name none opts
-      let h0 := truncateToHeader hdrSnap
+    if cfg.jobs > 1 && planArr.size >= 2 then
+      -- Warm the dominant shared post-import header snapshot ONCE on its header slice,
+      -- then elaborate & pipeline-emit ALL dirty law files via a work-stealing pool
+      -- (dropping each snapshot immediately after emit to keep peak RSS bounded).
       let mut slots : List (ImportKey × InitialSnapshot) := []
-      if h0.processedResult.get.isSome &&
-          (toSnapshotTree h0).getAll.all (fun n => n.diagnostics.msgLog.toArray.isEmpty) then
-        slots := [(first.importKey, h0)]
+      if let some rep := pickDominantValidInput planArr then
+        let hdrSnap ← check rep.file rep.key rep.name none opts
+        let h0 := truncateToHeader hdrSnap
+        if h0.processedResult.get.isSome &&
+            (toSnapshotTree h0).getAll.all (fun n => n.diagnostics.msgLog.toArray.isEmpty) then
+          slots := [(rep.importKey, h0)]
       let nextIdx ← IO.mkRef (0 : Nat)
-      let snapsRef ← IO.mkRef (Array.replicate planArr.size (none : Option InitialSnapshot))
+      let failedRef ← IO.mkRef false
       let workerCount := min cfg.jobs planArr.size
       let workerOpts := if workerCount >= 2 then Elab.async.set opts false else opts
       let mut workers : Array (Task (Except IO.Error Unit)) := #[]
@@ -951,34 +1038,33 @@ def lawBatch (outDir : System.FilePath) (cfg : LawBatchConfig) : IO UInt32 := do
           repeat
             let idx ← nextIdx.modifyGet fun i => (i, i + 1)
             if idx >= planArr.size then break
-            let (f, _) := planArr[idx]!
+            let (f, sig) := planArr[idx]!
             let prev := (selectImportHeader f.importKey slots).bind fun item =>
               rebase item.2 f.name (some f.headerStx)
             let snap ← check f.file f.source f.name prev workerOpts
             let _ := waitForFinalCmdState? snap
             let _ := (toSnapshotTree snap).getAll
-            snapsRef.modify fun arr => arr.set! idx (some snap)
+            if ← emitOne idx f sig snap then
+              failedRef.set true
         workers := workers.push t
       for t in workers do
         IO.ofExcept t.get
-      let snaps ← snapsRef.get
+      return if ← failedRef.get then 1 else 0
+    else
+      let mut failed := false
+      let mut slots : List (ImportKey × InitialSnapshot) := []
       for i in [:planArr.size] do
         let (f, sig) := planArr[i]!
-        match snaps[i]! with
-        | some snap => if ← emitOne f sig snap then failed := true
-        | none => failed := true
-    else
-      let mut slots : List (ImportKey × InitialSnapshot) := []
-      for (f, sig) in planArr do
         let prev := (selectImportHeader f.importKey slots).bind fun item =>
           rebase item.2 f.name (some f.headerStx)
         let snap ← check f.file f.source f.name prev opts
-        if ← emitOne f sig snap then failed := true
+        if ← emitOne i f sig snap then failed := true
         let h := truncateToHeader snap
         if h.processedResult.get.isSome &&
             (toSnapshotTree h).getAll.all (fun n => n.diagnostics.msgLog.toArray.isEmpty) then
-          slots := [(f.importKey, h)]
-    return if failed then 1 else 0
+          if (selectImportHeader f.importKey slots).isNone then
+            slots := (f.importKey, h) :: slots.take 3
+      return if failed then 1 else 0
   finally
     setEnvVar "GLEAN_OPT" prevOpt
     setEnvVar "GLEAN_CUDA" prevCuda

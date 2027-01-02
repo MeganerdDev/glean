@@ -722,6 +722,61 @@ TOOL char *asked(char *const argv[], const char *cwd) {
 }
 
 // ---------------------------------------------------------------- sha-256
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+#include <immintrin.h>
+static __attribute__((target("sha,sse4.1"))) void sha256_shani_blocks(
+    uint32_t h[8], const unsigned char *p, size_t nbytes, const uint32_t K[64]) {
+    const __m128i shuf = _mm_set_epi8(12,13,14,15, 8,9,10,11, 4,5,6,7, 0,1,2,3);
+    __m128i state0 = _mm_set_epi32((int)h[0], (int)h[1], (int)h[4], (int)h[5]);
+    __m128i state1 = _mm_set_epi32((int)h[2], (int)h[3], (int)h[6], (int)h[7]);
+    for (size_t at = 0; at < nbytes; at += 64) {
+        const unsigned char *b = p + at;
+        __m128i abef_save = state0, cdgh_save = state1;
+        __m128i msg0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(b +  0)), shuf);
+        __m128i msg1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(b + 16)), shuf);
+        __m128i msg2 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(b + 32)), shuf);
+        __m128i msg3 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(b + 48)), shuf);
+        __m128i msg, tmp;
+#define SHA_R4(M, KO) do { \
+        msg = _mm_add_epi32((M), _mm_loadu_si128((const __m128i *)(K + (KO)))); \
+        state1 = _mm_sha256rnds2_epu32(state1, state0, msg); \
+        msg = _mm_shuffle_epi32(msg, 0x0E); \
+        state0 = _mm_sha256rnds2_epu32(state0, state1, msg); \
+    } while (0)
+#define SHA_SCHED(M0, M1, M2, M3) do { \
+        (M0) = _mm_sha256msg1_epu32((M0), (M1)); \
+        tmp = _mm_alignr_epi8((M3), (M2), 4); \
+        (M0) = _mm_add_epi32((M0), tmp); \
+        (M0) = _mm_sha256msg2_epu32((M0), (M3)); \
+    } while (0)
+        SHA_R4(msg0,  0); SHA_R4(msg1,  4); SHA_R4(msg2,  8); SHA_R4(msg3, 12);
+        SHA_SCHED(msg0, msg1, msg2, msg3); SHA_R4(msg0, 16);
+        SHA_SCHED(msg1, msg2, msg3, msg0); SHA_R4(msg1, 20);
+        SHA_SCHED(msg2, msg3, msg0, msg1); SHA_R4(msg2, 24);
+        SHA_SCHED(msg3, msg0, msg1, msg2); SHA_R4(msg3, 28);
+        SHA_SCHED(msg0, msg1, msg2, msg3); SHA_R4(msg0, 32);
+        SHA_SCHED(msg1, msg2, msg3, msg0); SHA_R4(msg1, 36);
+        SHA_SCHED(msg2, msg3, msg0, msg1); SHA_R4(msg2, 40);
+        SHA_SCHED(msg3, msg0, msg1, msg2); SHA_R4(msg3, 44);
+        SHA_SCHED(msg0, msg1, msg2, msg3); SHA_R4(msg0, 48);
+        SHA_SCHED(msg1, msg2, msg3, msg0); SHA_R4(msg1, 52);
+        SHA_SCHED(msg2, msg3, msg0, msg1); SHA_R4(msg2, 56);
+        SHA_SCHED(msg3, msg0, msg1, msg2); SHA_R4(msg3, 60);
+#undef SHA_R4
+#undef SHA_SCHED
+        state0 = _mm_add_epi32(state0, abef_save);
+        state1 = _mm_add_epi32(state1, cdgh_save);
+    }
+    h[0] = (uint32_t)_mm_extract_epi32(state0, 3);
+    h[1] = (uint32_t)_mm_extract_epi32(state0, 2);
+    h[2] = (uint32_t)_mm_extract_epi32(state1, 3);
+    h[3] = (uint32_t)_mm_extract_epi32(state1, 2);
+    h[4] = (uint32_t)_mm_extract_epi32(state0, 1);
+    h[5] = (uint32_t)_mm_extract_epi32(state0, 0);
+    h[6] = (uint32_t)_mm_extract_epi32(state1, 1);
+    h[7] = (uint32_t)_mm_extract_epi32(state1, 0);
+}
+#endif
 
 TOOL void sha256(const void *data, size_t n, unsigned char out[32]) {
     static const uint32_t K[64] = {
@@ -734,6 +789,14 @@ TOOL void sha256(const void *data, size_t n, unsigned char out[32]) {
     memset(block, 0, sizeof block); memcpy(block, p + whole, rest); block[rest] = 0x80;
     size_t tail = rest < 56 ? 64 : 128; uint64_t bits = (uint64_t)n * 8;
     for (int i = 0; i < 8; i++) block[tail - 1 - i] = (unsigned char)(bits >> (8 * i));
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+    static int has_shani = -1;
+    if (has_shani < 0) has_shani = (__builtin_cpu_supports("sha") && __builtin_cpu_supports("sse4.1")) ? 1 : 0;
+    if (has_shani) {
+        if (whole) sha256_shani_blocks(h, p, whole, K);
+        sha256_shani_blocks(h, block, tail, K);
+    } else
+#endif
     for (size_t at = 0; at < whole + tail; at += 64) {
         const unsigned char *b = at < whole ? p + at : block + (at - whole);
         uint32_t w[64], a[8];

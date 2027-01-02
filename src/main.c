@@ -177,7 +177,8 @@ static char *speaks(const char *text, size_t n, int how) {
     if (how && laws) {
         const char *first = how == 1 ? "def main : IO Unit := glean.said ["
                           : how == 2 ? "def main : IO Unit := glean.speakAll ["
-                                     : "def main : IO Unit := glean.speakJourneyAot [";
+                          : how == 3 ? "def main : IO Unit := glean.speakJourneyAot ["
+                                     : "def main : IO Unit := glean.speakSealAll [";
         put(&t, first, strlen(first));
         for (int w = 0; w < worlds; w++) { if (w) put(&t, ", ", 2); put(&t, seen + world[w].off, world[w].len); }
         put(&t, "] [", 3);
@@ -226,7 +227,7 @@ static int program(int argc, char **argv, int file) {
     while ((k = fread(part, 1, 65536, f)) > 0) put(&text, part, k);
     free(part); fclose(f);
     if (emit) {
-        int how = go ? 1 : journey_aot ? 3 : whole ? 2 : 0;
+        int how = go ? 1 : journey_aot ? 3 : whole ? 2 : seal ? 4 : 0;
         char *last = speaks(text.s, text.n, how);
         if (!last) { fprintf(stderr, "%s: there is no law in it\n", argv[file]); free(text.s); return 1; }
         if (text.n && text.s[text.n - 1] != '\n') put(&text, "\n", 1);
@@ -236,18 +237,20 @@ static int program(int argc, char **argv, int file) {
     }
     if (go) {                               // what was checked is handed to the machine in a file of its own
         if (!said_file) said_file = malloc(4096);
-        if (!said_file) return 1;
+        if (!said_file) { free(text.s); return 1; }
         int out = mktemp_fd(said_file, 4096, "glean-said");
-        if (out < 0) { fprintf(stderr, "glean: no room to work in\n"); return 1; }
+        if (out < 0) { *said_file = 0; fprintf(stderr, "glean: no room to work in\n"); free(text.s); return 1; }
         glean_close(out); atexit(unsaid); set_env_var("GLEAN_SAID", said_file, 1);
     }
     if (!setup_file) setup_file = malloc(4096);
-    if (!setup_file) return 1;
+    if (!setup_file) { free(text.s); unsaid(); return 1; }
     int fd = mktemp_fd(setup_file, 4096, "glean-setup");
+    if (fd < 0) *setup_file = 0;
 #ifdef _WIN32
     if (!stdin_file) stdin_file = malloc(4096);
-    if (!stdin_file) return 1;
+    if (!stdin_file) { if (fd >= 0) { glean_close(fd); forget(); } free(text.s); unsaid(); return 1; }
     int in_fd = mktemp_fd(stdin_file, 4096, "glean-stdin");
+    if (in_fd < 0) *stdin_file = 0;
     size_t wrote_in = 0;
     while (in_fd >= 0 && wrote_in < text.n) {
         unsigned chunk = (text.n - wrote_in) > 65536u ? 65536u : (unsigned)(text.n - wrote_in);
@@ -257,24 +260,36 @@ static int program(int argc, char **argv, int file) {
     }
     int ok_io = (in_fd >= 0 && fd >= 0 && wrote_in == text.n &&
                  glean_write(fd, SETUP, (unsigned)(sizeof SETUP - 1)) == (int)(sizeof SETUP - 1));
-    if (!ok_io) { fprintf(stderr, "glean: no room to work in\n"); return 1; }
+    if (!ok_io) {
+        fprintf(stderr, "glean: no room to work in\n");
+        if (fd >= 0) glean_close(fd);
+        if (in_fd >= 0) glean_close(in_fd);
+        free(text.s); forget(); unstdin(); unsaid(); return 1;
+    }
     free(text.s); glean_close(fd); atexit(forget); atexit(unstdin);
-    if (glean_lseek(in_fd, 0, SEEK_SET) < 0 || glean_dup2(in_fd, 0) < 0) return 1;
+    if (glean_lseek(in_fd, 0, SEEK_SET) < 0 || glean_dup2(in_fd, 0) < 0) {
+        glean_close(in_fd); forget(); unstdin(); unsaid(); return 1;
+    }
     glean_close(in_fd);
 #else
     FILE *in = tmpfile();
     if (!in || fd < 0 || fwrite(text.s, 1, text.n, in) != text.n || fflush(in) ||
         glean_write(fd, SETUP, sizeof SETUP - 1) != (ssize_t)(sizeof SETUP - 1)) {
-        fprintf(stderr, "glean: no room to work in\n"); return 1;
+        fprintf(stderr, "glean: no room to work in\n");
+        if (in) fclose(in);
+        if (fd >= 0) glean_close(fd);
+        free(text.s); forget(); unsaid(); return 1;
     }
     free(text.s); glean_close(fd); atexit(forget);
-    rewind(in); if (glean_dup2(glean_fileno(in), 0) < 0) return 1;
+    rewind(in);
+    if (glean_dup2(glean_fileno(in), 0) < 0) { fclose(in); forget(); unsaid(); return 1; }
+    fclose(in);
     glean_lseek(0, 0, SEEK_SET);
 #endif
     char **own = calloc((size_t)argc + 6, sizeof *own);
     char *setup = malloc(4200);
     int n = 0;
-    if (!own || !setup) return 1;
+    if (!own || !setup) { free(own); free(setup); forget(); unstdin(); unsaid(); return 1; }
     snprintf(setup, 4200, "--setup=%s", setup_file);
     own[n++] = argv[0]; own[n++] = "-DwarningAsError=true"; own[n++] = setup; own[n++] = "--stdin";
     if (emit) own[n++] = "--run";

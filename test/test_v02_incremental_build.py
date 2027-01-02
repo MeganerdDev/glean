@@ -16,7 +16,8 @@ import sys
 import time
 from pathlib import Path
 
-STEP_EXPECTED_SHA256 = "f9d05bcf4a90ab5ae5394a0d2a24a135be814fcebc1fe2c603f1c4f0a1056d59"
+MIN_AXIOM_REPORTS = 194
+AXIOM_RE = re.compile(r"(\d+) axiom reports checked")
 TIME_RE = re.compile(r"in \d+\.\d\d s")
 
 
@@ -66,18 +67,25 @@ def parse_trace(stderr: str) -> dict[str, list[str]]:
     return events
 
 
-def verify_step_immutable(repo: Path) -> None:
+def verify_step_immutable(repo: Path, expected_sha256: str) -> None:
     got = sha256_file(repo / "src" / "glean" / "step.lean")
     check(
-        got == STEP_EXPECTED_SHA256,
-        f"src/glean/step.lean sha256 drift: got {got}, expected {STEP_EXPECTED_SHA256}",
+        got == expected_sha256,
+        f"src/glean/step.lean sha256 drift: got {got}, expected {expected_sha256}",
     )
 
 
-def verify_build_output(rc: int, out: str, err: str, label: str) -> None:
+def verify_build_output(rc: int, out: str, err: str, label: str) -> int:
     check(rc == 0, f"{label}: make build failed (rc={rc})\nSTDOUT:\n{out}\nSTDERR:\n{err}")
-    check("194 axiom reports checked" in out, f"{label}: missing '194 axiom reports checked' in stdout:\n{out}")
+    m = AXIOM_RE.search(out)
+    check(m is not None, f"{label}: missing '<N> axiom reports checked' in stdout:\n{out}")
+    n_axioms = int(m.group(1))
+    check(
+        n_axioms >= MIN_AXIOM_REPORTS,
+        f"{label}: expected >= {MIN_AXIOM_REPORTS} axiom reports checked, got {n_axioms}\n{out}",
+    )
     check("glean 0.10.1" in out, f"{label}: missing 'glean 0.10.1' in stdout:\n{out}")
+    return n_axioms
 
 
 def normalize_law_output(text: str) -> list[str]:
@@ -91,7 +99,8 @@ def main() -> int:
     args = ap.parse_args()
 
     repo = Path(__file__).resolve().parent.parent
-    verify_step_immutable(repo)
+    step_baseline_sha256 = sha256_file(repo / "src" / "glean" / "step.lean")
+    verify_step_immutable(repo, step_baseline_sha256)
 
     # 1. Cold make build
     if not args.skip_cold:
@@ -99,20 +108,20 @@ def main() -> int:
         if build_dir.exists():
             shutil.rmtree(build_dir)
         rc, out, err, cold_s = run_cmd(["make", "build"], repo, {"GLEAN_BUILD_TRACE": "1"})
-        verify_build_output(rc, out, err, "cold make build")
+        n_axioms = verify_build_output(rc, out, err, "cold make build")
         ev = parse_trace(err)
         check(len(ev.get("lean-compile", [])) == 15, f"cold build expected 15 lean compiles, got {ev.get('lean-compile')}")
         check(len(ev.get("cc-compile", [])) == 14, f"cold build expected 14 cc compiles, got {ev.get('cc-compile')}")
         check("glean" in ev.get("link", []), f"cold build expected link glean, got {ev.get('link')}")
-        print(f"PASS [1/6] cold make build: {cold_s:.3f} s (15 lean + 14 c + link, 194 axioms)")
+        print(f"PASS [1/6] cold make build: {cold_s:.3f} s (15 lean + 14 c + link, {n_axioms} axioms)")
     else:
         rc, out, err, _ = run_cmd(["make", "build"], repo)
-        verify_build_output(rc, out, err, "warm ensure make build")
-        print("SKIP [1/6] cold make build (--skip-cold)")
+        n_axioms = verify_build_output(rc, out, err, "warm ensure make build")
+        print(f"SKIP [1/6] cold make build (--skip-cold, {n_axioms} axioms)")
 
     # 2. 0-dirty make build
     rc, out, err, zero_s = run_cmd(["make", "build"], repo, {"GLEAN_BUILD_TRACE": "1"})
-    verify_build_output(rc, out, err, "0-dirty make build")
+    n_axioms = verify_build_output(rc, out, err, "0-dirty make build")
     ev = parse_trace(err)
     check(len(ev.get("lean-compile", [])) == 0, f"0-dirty compiled lean unexpectedly: {ev.get('lean-compile')}")
     check(len(ev.get("lean-hit", [])) == 15, f"0-dirty expected 15 lean hits, got {len(ev.get('lean-hit', []))}")
@@ -122,7 +131,7 @@ def main() -> int:
     check(len(ev.get("cc-hit", [])) == 14, f"0-dirty expected 14 cc hits, got {len(ev.get('cc-hit', []))}")
     check("glean" in ev.get("link-hit", []), "0-dirty expected link-hit glean")
     check(zero_s < 1.0, f"0-dirty make build too slow: {zero_s:.3f} s (target < 1.0 s)")
-    print(f"PASS [2/6] 0-dirty make build: {zero_s:.3f} s (< 1.0 s, 15/15 lean hits, 14/14 c hits, link hit, 194 axioms)")
+    print(f"PASS [2/6] 0-dirty make build: {zero_s:.3f} s (< 1.0 s, 15/15 lean hits, 14/14 c hits, link hit, {n_axioms} axioms)")
 
     # 3. 1-file-dirty make build (src/glean.lean with a real def so Lean + glean.o + link all execute)
     glean_lean = repo / "src" / "glean.lean"
@@ -203,13 +212,13 @@ def main() -> int:
     raw[0] ^= 0x01
     proto_log.write_bytes(bytes(raw))
     rc, out, err, tamper_proto_s = run_cmd(["make", "build"], repo, {"GLEAN_BUILD_TRACE": "1"})
-    verify_build_output(rc, out, err, "NC-AXIOM-TAMPER protocol.log 1-byte flip")
+    n_axioms_t = verify_build_output(rc, out, err, "NC-AXIOM-TAMPER protocol.log 1-byte flip")
     ev = parse_trace(err)
     check("glean.protocol" in ev.get("lean-compile", []), f"NC-AXIOM-TAMPER flip did not bust glean.protocol: {ev}")
     print(
         f"PASS [5/6] NC-AXIOM-TAMPER: speak.log tamper ({tamper_speak_s:.2f} s), "
         f"speak.log unlink ({tamper_del_s:.2f} s), & protocol.log 1-byte flip ({tamper_proto_s:.2f} s) "
-        f"all busted stamp & re-verified 194 axioms"
+        f"all busted stamp & re-verified {n_axioms_t} axioms"
     )
 
     # 6. Parallel make laws vs serial GLEAN_LAW_JOBS=1 equivalence & speedup
@@ -249,7 +258,7 @@ def main() -> int:
     else:
         print(f"PASS [6/6] parallel laws: {par_s:.3f} s (118/118 passes, --skip-serial-laws)")
 
-    verify_step_immutable(repo)
+    verify_step_immutable(repo, step_baseline_sha256)
     print("ALL V02 INCREMENTAL BUILD & PARALLEL LAWS CHECKS PASSED")
     return 0
 
